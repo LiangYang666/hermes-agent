@@ -17,7 +17,7 @@ CREATE_FIELDS = frozenset({'request_id', 'source', 'cwd', 'model', 'toolsets',
                            'yolo', 'safe_mode', 'ignore_user_config',
                            'skills', 'checkpoints', 'accept_hooks', 'pass_session_id', 'follow_profile_config',
                            'service_tier', 'cwd_explicit', 'run_budget', 'verbose', 'row_cwd', 'project_id',
-                           'client_env', 'client'})
+                           'client_env', 'client', 'observer'})
 # Sections a ``follow_profile_config`` session re-reads from the owning profile's CURRENT config each
 # turn (main's Bot Chat row), credentials included: a frozen key never crosses a profile route change.
 FOLLOW_MODEL_SECTIONS = ('model', 'providers', 'custom_providers', 'fallback_providers', 'fallback_model', 'model_aliases')
@@ -168,6 +168,10 @@ class LocalSessionPolicy:
     # An ACP session's edit approval (``session.mutate edit_policy``; main's ACP modes): ``ask`` (Default),
     # ``workspace_session`` (Accept Edits) or ``session`` (Don't Ask). Sensitive paths always ask.
     edit_approval_policy: str = 'ask'
+    # A BYSTANDER session (a cockpit's observer that watches another session and says one sentence):
+    # no memory recall, no background self-review, no memory-writing toolset. Per session because the
+    # cockpit spawns one ACP viewer per session and the owner is shared by everyone else (#76 D).
+    observer: bool = False
 
     def client_env(self):
         return None if self.client_env_json is None else json.loads(self.client_env_json)
@@ -460,6 +464,8 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
     bad_bypass = next((name for name in BYPASS_FIELDS if name in params and type(params[name]) is not bool), None)
     if bad_bypass:
         _refuse(bad_bypass, 'must be a boolean')
+    if 'observer' in params and type(params['observer']) is not bool:
+        _refuse('observer', 'must be a boolean')
     safe_mode = params.get('safe_mode', False)
     ignore_user_config = safe_mode or params.get('ignore_user_config', False)
     if 'api_key' in params and (not isinstance(params['api_key'], str) or not params['api_key'].strip()):
@@ -526,7 +532,7 @@ def build_policy(params, config, *, private_secrets=None, profile_terminal=True,
                               safe_mode=safe_mode, ignore_user_config=ignore_user_config,
                               coding_posture=coding_posture, client_env_json=client_env,
                               client_env_remote=client_env is not None and not client_local,
-                              client_env_rules_json=rules)
+                              client_env_rules_json=rules, observer=params.get('observer') is True)
 
 
 def terminal_uses_host_cwd(terminal):
@@ -1135,42 +1141,28 @@ def restore_policy(data):
     cwd spelled for the other OS, a key another build wrote) and nothing looser.
     """
     try:
-        policy = _stored_policy(data)
-        _check_stored_surface(policy)
-        if not isinstance(policy.cwd, str) or not _stored_cwd_is_absolute(policy.cwd):
-            raise _policy_refused('cwd', 'the stored working directory is missing or not absolute')
-        # model=None/'' is what our own writers persist when the model cannot be resolved (session_local
-        # ``or None``, session_kanban's raw resolution); the launch path resolves an empty policy model
-        # from the profile's config (session_hosted_rpc falls back to _resolve_gateway_model; #35381
-        # made the runtime recover it). Refusing it here stranded the session forever (#148540).
-        if policy.model not in (None, '') and (not isinstance(policy.model, str) or not policy.model.strip()):
-            raise _policy_refused('model', 'the stored model is not a model name')
-        if not isinstance(policy.toolsets, (list, tuple)) or any(
-                not isinstance(name, str) for name in policy.toolsets):
-            raise _policy_refused('toolsets', 'the stored toolsets are not a list of names')
-        if type(policy.safe_mode) is not bool or type(policy.ignore_user_config) is not bool:
-            raise _policy_refused('safe_mode' if type(policy.safe_mode) is not bool
-                                  else 'ignore_user_config', 'the stored flag is not a boolean')
-        if not isinstance(policy.skills_prompt, (str, type(None))):
-            raise _policy_refused('skills_prompt', 'the stored skills prompt is not a string')
-        if type(policy.coding_posture) is not bool:
-            raise _policy_refused('coding_posture', 'the stored flag is not a boolean')
-        if not _valid_client_env(policy.client_env_json):
-            raise _policy_refused('client_env_json', 'the stored client environment map is malformed')
-        if type(policy.client_env_remote) is not bool:
-            raise _policy_refused('client_env_remote', 'the stored flag is not a boolean')
-        if not _valid_client_env(policy.client_env_rules_json, list):
-            raise _policy_refused('client_env_rules_json', 'the stored client environment rules are '
-                                                           'malformed')
-        if not isinstance(policy.edit_approval_policy, str) or (
-                policy.edit_approval_policy not in EDIT_APPROVAL_POLICIES):
-            raise _policy_refused('edit_approval_policy', 'the stored edit approval policy is unknown')
-        if policy.edit_approval_policy != 'ask' and (policy.source, policy.platform) not in {
-                ('acp', 'acp'), ('local', 'acp')}:
-            raise _policy_refused('edit_approval_policy', 'only an acp receipt may store a non-ask '
-                                                          'edit approval policy')
-        if policy.safe_mode and not policy.ignore_user_config:
-            raise _policy_refused('safe_mode', 'safe mode requires ignore_user_config')
+        # Unknown keys are the forward case (a field a newer owner wrote this owner does not know):
+        # drop them rather than refuse a whole session, and let the checks below judge the rest.
+        known = {name for name in LocalSessionPolicy.__dataclass_fields__}
+        policy = LocalSessionPolicy(**{k: v for k, v in data.items() if k in known})
+        from gateway.session_a2a import is_forward_policy
+        surfaces = {**SURFACES, 'cron': 'cron', 'kanban': 'cli', 'bot_room': 'bot_room'}
+        if ((not is_forward_policy(policy) and
+             (policy.source not in surfaces or policy.platform != surfaces[policy.source]))
+                or not isinstance(policy.cwd, str) or not Path(policy.cwd).is_absolute()
+                or not isinstance(policy.model, str) or not policy.model.strip()
+                or not isinstance(policy.toolsets, (list, tuple))
+                or any(not isinstance(name, str) for name in policy.toolsets)
+                or type(policy.safe_mode) is not bool or type(policy.ignore_user_config) is not bool
+                or not isinstance(policy.skills_prompt, (str, type(None)))
+                or type(policy.coding_posture) is not bool
+                or not _valid_client_env(policy.client_env_json) or type(policy.client_env_remote) is not bool
+                or not _valid_client_env(policy.client_env_rules_json, list)
+                or type(policy.observer) is not bool
+                or policy.edit_approval_policy not in EDIT_APPROVAL_POLICIES
+                or (policy.edit_approval_policy != 'ask' and policy.source != 'acp')
+                or (policy.safe_mode and not policy.ignore_user_config)):
+            raise ValueError('invalid policy')
         from dataclasses import replace
         for name in ('config_json', 'request_json', 'terminal_json'):
             try:

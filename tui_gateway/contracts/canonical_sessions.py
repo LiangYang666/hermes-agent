@@ -58,6 +58,9 @@ class CanonicalCreateParams(ProfileParams):
     client_env: dict[str, str] | None = None
     # The creating client's self-declared label, echoed as ``session.info.client``; no policy reads it.
     client: CanonicalClientIdentity | None = None
+    # A bystander session (a cockpit's observer): no memory recall, no background self-review and
+    # no memory-writing toolset for this session only — the owner is shared with everything else.
+    observer: bool = False
 
 
 class CanonicalResumeParams(ProfileParams):
