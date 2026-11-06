@@ -60,6 +60,9 @@ class CanonicalCreateParams(ProfileParams):
     client: CanonicalClientIdentity | None = None
     # The client's terminal width, as session.resume takes it: the Hermes-Relay app sends it on every create.
     cols: int | None = None
+    # A bystander session (a cockpit's observer): no memory recall, no background self-review and
+    # no memory-writing toolset for this session only — the owner is shared with everything else.
+    observer: bool = False
 
 
 class CanonicalResumeParams(ProfileParams):
