@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _METADATA = frozenset({'rename', 'archive', 'sidebar'})
 # Prepared off the commit like model, then published as a new frozen policy.
-_POLICY = frozenset({'model', 'reasoning', 'workspace', 'editor_mcp', 'edit_policy'})
+_POLICY = frozenset({'model', 'reasoning', 'workspace', 'editor_mcp', 'edit_policy', 'context_budget'})
 # Commits whose next request re-sends the whole prompt (a route switch, a compaction, a new session).
 _CACHE_REWRITES = frozenset({'model', 'reset', 'compress'})
 # Controls that leave the transcript alone authorize on the lineage owner (see ``_owner_ref``).
@@ -385,7 +385,7 @@ def _project_committed(authority, ref, operation, result):
     if operation == 'workspace':
         # The committed folder is newer than a project tool move still waiting for the turn boundary.
         authority.sessions[ref.session_id].pending_workspace = None
-    if operation in {'model', 'reasoning', 'workspace', 'edit_policy'}:
+    if operation in {'model', 'reasoning', 'workspace', 'edit_policy', 'context_budget'}:
         # Every viewer repaints its model, reasoning pill or workspace from the published policy,
         # as main's _emit_session_info did after the live change.
         from gateway.session_local import publish_local_session_info
