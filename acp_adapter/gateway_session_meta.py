@@ -98,10 +98,18 @@ def config_options(models: SessionModelState | None, info: dict, mode_id: str) -
                               [(m.model_id, m.name) for m in models.available_models]))
     # ``session.info`` reports the level in force, never ``default`` (a reset session reads the profile's), so
     # ``default`` is offered only while no level is set: a pick never shows as another value than the one chosen.
-    from agent.reasoning_effort import offered_effort_levels
+    from agent.reasoning_effort import offered_effort_levels, route_offered_efforts
+    model_id = models.current_model_id if models is not None else info.get("model")
     levels = offered_effort_levels(
-        info.get("provider"), info.get("model"), info.get("base_url"), info.get("api_mode"),
+        info.get("provider"), model_id, info.get("base_url"), info.get("api_mode"),
     )
+    # The fork's route ladder (DashScope families, etc.) narrows what upstream's menu offers:
+    # keep upstream's explicit-declaration and persistent filtering, then intersect with the
+    # route's advertised ladder when the fork knows one for this (provider, model).
+    from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS
+    route_levels = route_offered_efforts(info.get("provider"), model_id)
+    if route_levels and route_levels != OPENAI_COMPAT_WIRE_EFFORTS:
+        levels = tuple(v for v in levels if v in route_levels) or route_levels
     effort = info.get("reasoning_effort") if info.get("reasoning_effort") in levels else "default"
     options.append(select(REASONING_CONFIG_ID, "Reasoning effort", "thought_level", effort,
                           [(v, v) for v in (levels if effort in levels else ("default", *levels))]))
