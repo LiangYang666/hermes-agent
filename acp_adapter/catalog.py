@@ -56,9 +56,18 @@ def logical_session_id(home, session_id):
     if not store_exists(scope):
         return session_id
     with open_persistence_reader(scope.profile_dir) as persistence:
-        lineage = persistence.lineage.lineage(session_id)
+        lineage = list(persistence.lineage.lineage(session_id) or [session_id])
         root = lineage[0] if lineage else session_id
-        return _local_owners(persistence).get(root, root)
+        owners = _local_owners(persistence)
+        # An editor that talked to the pre-gateway ACP server holds the chain's CREATION id, while
+        # `sessions adopt` binds a pre-gateway chat at its compression TIP only (the receipt's
+        # lineage is [tip], enforced by validate_local_lineage). Looking the owner up at the root
+        # alone therefore misses every adopted chain and the gateway answers `not_found`. Walk the
+        # chain tip-first instead: whichever segment carries a receipt names the owner.
+        for candidate in reversed(lineage):
+            if candidate in owners:
+                return owners[candidate]
+        return root
 
 
 def catalog_sessions(home, cwd=None):
