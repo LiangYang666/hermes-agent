@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from datetime import datetime, UTC
@@ -9,11 +10,53 @@ from typing import Any
 
 from hermes_constants import translate_cwd_for_wsl_backend, windows_path_to_wsl
 
+logger = logging.getLogger(__name__)
+
 
 def _translate_acp_cwd(cwd: str) -> str:
     """Translate Windows ACP cwd values (``E:\\Projects``, ``\\\\wsl.localhost\\``) to POSIX form
     when Hermes runs in WSL so agents, tools, and persisted sessions agree; no-op elsewhere."""
     return translate_cwd_for_wsl_backend(str(cwd))
+
+
+def _decode_config_model(
+    raw_model: str | None, *, config_provider: str | None = None,
+    user_providers: dict | None = None, custom_providers: list | None = None,
+) -> tuple[str, str | None]:
+    """Split a qualified config default (``xiaomi:mimo-v2.6-flash``) into (model, provider).
+
+    ``model.default`` is written by hand, by ``hermes config set``, and by Agentus. The qualified
+    ``provider:model`` form is legal — it is exactly what ``-m`` and ``/model`` accept and what
+    ``parse_model_input`` decodes — but this resolver used to hand the whole string to the
+    configured ``model.provider`` as a model id, so the session came up as
+    ``deepseek:xiaomi:mimo-v2.6-flash`` and every turn 400'd on the upstream's model whitelist
+    (#102). Same owner as the CLI/TUI/oneshot startup paths, so a default that names its own
+    provider wins over a stale ``model.provider`` here too.
+
+    Returns the input untouched when there is nothing to decode (plain ids, aggregator-native
+    slugs, unknown prefixes).
+    """
+    raw = (raw_model or "").strip()
+    if not raw:
+        return raw_model or "", config_provider
+    try:
+        from hermes_cli.model_switch import resolve_startup_model_route
+
+        route = resolve_startup_model_route(
+            raw, current_provider=str(config_provider or ""),
+            user_providers=user_providers or None, custom_providers=custom_providers or None)
+    except Exception:
+        logger.debug("ACP: config model %r left undecoded", raw, exc_info=True)
+        return raw, config_provider
+    if route is None or not route.model:
+        return raw, config_provider
+    if route.provider and config_provider and route.provider != str(config_provider):
+        # Both halves are explicit and disagree. Honour the prefix (as every other startup path
+        # does) but say so loudly — the alternative is the silent 400 this decode exists to stop.
+        logger.warning(
+            "ACP: model.default %r names provider %r while model.provider is %r — routing to %r",
+            raw, route.provider, config_provider, route.provider)
+    return route.model, (route.provider or config_provider)
 
 
 def _normalize_cwd_for_compare(cwd: str | None) -> str:
