@@ -631,7 +631,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         for admission_id in other_ids:
             await self._cancel_admission(session_id, admission_id)
 
-    async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None):
+    async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None,
+                                   foreign_turn=False):
         """Cancel all ACP-owned work for *session_id* (unacked/in-flight input_ids + owned
         admissions) queued-first on the authority, falling back cleanly on older owners."""
         from hermes_cli.gateway_client import GatewayRPCError
@@ -641,6 +642,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             owned.append(extra_admission)
         input_ids = self._session_input_ids(session_id)
         if not input_ids and not owned:
+            if foreign_turn:
+                # Stop belongs to the SESSION, not to whoever submitted the prompt (#108).
+                await self._cancel_foreign_turn(session_id)
             return
         client = await self._client()
         params: dict[str, object] = {"session_id": session_id}
@@ -682,7 +686,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         session_id = self._aliases.get(session_id, session_id)
         if session_id not in self._snapshots:
             raise GatewayClientError("not_found")
-        await self._cancel_session_work(session_id)
+        await self._cancel_session_work(session_id, foreign_turn=True)
 
     async def close_session(self, session_id, **kwargs):
         """``session/close``: the editor is done with this thread but keeps running. Cancel our work in it
@@ -732,6 +736,33 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 self._closing[session_id] = remaining
         logger.info("Closed ACP session %s", session_id)
         return CloseSessionResponse()
+
+    async def _cancel_foreign_turn(self, session_id):
+        """Stop a turn THIS viewer did not admit (#108).
+
+        A gateway-owned session outlives any one surface: the turn the operator can see running may
+        have been claimed by a background notice, a scheduled job, or another viewer. Stop belongs
+        to the SESSION, not to whoever happened to submit the prompt, so returning silently here
+        left the cockpit reporting a stop that never happened (issue #108).
+
+        The generation comes from our own snapshot, which the event pump keeps current
+        (``_events`` copies ``execution_generation`` off every frame), so no extra round-trip is
+        needed. A turn that moved between our read and the interrupt answers ``stale_generation``:
+        that turn is already gone, which is what the operator asked for, so it is not an error.
+        """
+        client = await self._client()
+        for attempt in range(3):
+            generation = (self._snapshots.get(session_id) or {}).get("execution_generation")
+            if generation is None:
+                return
+            try:
+                await client.rpc("session.interrupt", session_id=session_id,
+                                 execution_generation=generation)
+                return
+            except GatewayClientError as exc:
+                if str(exc) != "stale_generation":
+                    raise
+                await asyncio.sleep(0.1 * (attempt + 1))
 
     async def fork_session(self, cwd, session_id, mcp_servers=None, **kwargs):
         from acp.schema import ForkSessionResponse
