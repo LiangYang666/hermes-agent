@@ -1088,6 +1088,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         submit = {'text': text}
         if attachments:
             submit['attachments'] = attachments
+        # ACP `session/prompt` `_meta.hermesStudio` carries the per-turn surface (Studio dispatch /
+        # completion / live call). It is a model-bound note, never a replacement for `text`.
+        from gateway.session_surface import submit_surface_fields
+        surface_meta = kwargs.get('hermesStudio')
+        if isinstance(surface_meta, dict):
+            submit.update(submit_surface_fields(surface_meta))
         await self._reject_if_closed(session_id)
         client, link, resumes, receipt = await self._submit_prompt(
             session_id, retry_key, input_id, staged, submit,

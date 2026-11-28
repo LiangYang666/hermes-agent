@@ -3189,6 +3189,7 @@ export interface PromptSubmitParams {
   queued?: boolean | null
   surface?: string | null
   voice_context?: string | null
+  studio_context?: string | null
   voice_turn?: boolean | null
   voice_aside?: VoiceAside | null
   title_preview?: string | null
@@ -5801,6 +5802,7 @@ export interface CanonicalCreateParams {
   client_env?: Record<string, string> | null
   client?: CanonicalClientIdentity | null
   cols?: number | null
+  observer?: boolean
 }
 export interface CanonicalSnapshot {
   session_id: string
@@ -6046,6 +6048,7 @@ export interface CanonicalSubmitParams {
   hermes_launched?: boolean
   surface?: string | null
   voice_context?: string | null
+  studio_context?: string | null
   interrupted?: boolean
   voice_turn?: boolean
   voice_aside?: VoiceAside | null
