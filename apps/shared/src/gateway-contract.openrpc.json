@@ -9268,6 +9268,7 @@
             "default": null,
             "title": "Client Env"
           },
+<<<<<<< HEAD
           "client": {
             "anyOf": [
               {
@@ -9278,6 +9279,12 @@
               }
             ],
             "default": null
+=======
+          "observer": {
+            "default": false,
+            "title": "Observer",
+            "type": "boolean"
+>>>>>>> 99d5201214 (fix(surface): keep Studio metadata out of durable user rows)
           }
         },
         "title": "CanonicalCreateParams",
@@ -12187,6 +12194,18 @@
             ],
             "default": null,
             "title": "Voice Context"
+          },
+          "studio_context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Studio Context"
           },
           "interrupted": {
             "default": false,
@@ -35862,6 +35881,18 @@
             ],
             "default": null,
             "title": "Voice Context"
+          },
+          "studio_context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Studio Context"
           },
           "voice_turn": {
             "anyOf": [
