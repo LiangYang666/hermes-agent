@@ -284,6 +284,10 @@ def _maybe_title_session_at_turn_start(
 ) -> None:
     """Kick off auto-titling for the session's first user message; never fatal."""
     agent._title_followup = None
+    # A Studio system delivery (completion wake) has no user words: its notice rides a surface
+    # note, and must never become a session title.
+    if getattr(agent, "_gateway_turn_system_delivery", False):
+        return
     session_db = _turn_session_db(agent)
     session_id = getattr(agent, "session_id", None)
     if not session_db or not session_id:
