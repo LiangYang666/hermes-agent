@@ -70,6 +70,14 @@ AUTOMATION_INTERRUPTED_NOTICE = (
     "An automated delivery was interrupted and was not run again. Some "
     "actions may already have run; verify their effects."
 )
+# #123: a lost turn (an ``unknown`` admission fenced by a hard restart) is settled automatically —
+# there is no person to ask to resend, so the FIFO must not pause on it. This neutral copy is written
+# into the transcript when the turn never produced a result (hard-kill residue): nothing ran, so the
+# reader is told plainly it was closed automatically and can resend if still wanted.
+AUTO_SETTLED_LOST_TURN_NOTICE = (
+    "This turn was lost when the service restarted and was closed automatically. "
+    "Nothing was processed; send it again if you still want it done."
+)
 # Durable tail roles a failed turn leaves open: its accepted ``user`` row, or the ``tool`` row of a
 # call that ran before the failure. An ``assistant`` tail is already closed (a reply or a boundary).
 OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
