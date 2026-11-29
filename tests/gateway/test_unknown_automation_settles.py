@@ -1,10 +1,10 @@
-"""GW-10 (#139532): an ``unknown`` admission no person is waiting on settles as interrupted.
+"""GW-10 (#139532) + #123: every ``unknown`` admission settles as interrupted, not just automation.
 
-A turn lost across an owner restart is fenced ``unknown`` and pauses the session's FIFO until a
-person resolves it, because only they know whether to resend it. An automation delivery (a cron
-run, a ``local_automation_v1`` completion, a native automation envelope) has nobody to ask: it
-settles ``interrupted`` (never replayed), the transcript gets a notice, and the FIFO moves on.
-Real ``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
+A turn lost across an owner restart is fenced ``unknown`` and used to pause the session's FIFO until
+a person clicked Discard. #123 decided that sending the next message IS the intent to drop the lost
+turn, so all of them now settle automatically at boot / on the drain — including a CLI or panel
+``session send`` (a plain ``uid:`` principal, which GW-10's is_unattended predicate missed). Real
+``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
 """
 import queue
 from types import SimpleNamespace
@@ -124,16 +124,22 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatch):
+async def test_a_persons_unknown_turn_auto_settles_and_fifo_moves_on(tmp_path, monkeypatch):
+    """#123: a person's lost turn (a CLI / panel `session send` carries the same uid principal) no
+    longer pauses the FIFO waiting for a human to click Discard. Sending the follower IS the intent
+    to drop the lost turn, so boot recovery settles it automatically and the follower runs."""
     executed = []
     store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
     try:
-        assert _statuses(authority.db)[head_id] == ('unknown', None)
+        # Boot recovery already settled the person's lost turn — no `unknown` left to pause on.
+        assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
+        notices = [m['content'] for m in authority.db.get_messages('s') if m.get('display_kind') == 'failed_turn']
+        assert notices and ('closed automatically' in notices[0] or 'resend' in notices[0].lower()), notices
         authority._schedule(SessionRef('p', 's'))
         live = authority.sessions['s']
-        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain paused')
-        assert executed == []
-        assert _statuses(authority.db)[follower_id] == ('queued', None)
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert executed == ['FOLLOWER']
+        assert _statuses(authority.db)[follower_id] == ('terminal', 'completed')
     finally:
         store.close_all_db_handles()
 
@@ -175,23 +181,21 @@ async def test_automation_fenced_unknown_in_this_owner_settles_on_the_drain(tmp_
 
 
 @pytest.mark.asyncio
-async def test_messaging_pause_notice_names_discard_and_discard_resumes_the_fifo(tmp_path, monkeypatch):
-    """Messaging: the paused notice says why and offers `/discard` in the chat; `/discard` there
-    resolves the person's lost turn through the same ``resolve_unknown`` and the follower runs."""
-    from gateway.session_ingress import pause_notice
+async def test_messaging_lost_turn_auto_settled_discard_is_noop(tmp_path, monkeypatch):
+    """Messaging: a person's lost turn is auto-settled at boot (#123), so by the time anyone looks
+    there is nothing to discard. `discard_lost_turns` stays idempotent (no double-settle) and the
+    follower already ran — the chat's /discard command remains a harmless no-op for this shape."""
     from gateway.slash_commands_session import discard_lost_turns
     executed = []
     store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
     try:
-        notice = pause_notice(authority, SessionRef('p', 's'), 'unknown_execution')
-        assert '/discard' in notice and 'restarted' in notice, notice
-        reply = await discard_lost_turns(authority, 's')
-        assert '1' in reply and 'discard' in reply.lower(), reply
+        assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
         live = authority.sessions['s']
+        authority._schedule(SessionRef('p', 's'))
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
         assert executed == ['FOLLOWER']
-        assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
         assert 'nothing' in (await discard_lost_turns(authority, 's')).lower()
+        assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
     finally:
         store.close_all_db_handles()
 
@@ -262,5 +266,48 @@ async def test_lost_automation_worker_settles_on_its_own_exit_and_runs_the_queue
         statuses = _statuses(db)
         assert statuses[head_id] == ('terminal', 'interrupted')
         assert statuses[follower.admission_id][0] == 'terminal'
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_cli_panel_uid_principal_lost_turn_auto_settles(tmp_path, monkeypatch):
+    """#123 red proof: a CLI / panel `session send` lands with a plain `uid:` principal and NO
+    automation/webhook/kanban marker. The old GW-10 `is_unattended()` returned False for it, so the
+    FIFO paused forever and only a human clicking Discard in a browser could free it — precisely the
+    permanent stall the issue reports. It must now settle automatically at boot and the follower run.
+    """
+    executed = []
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    db = store._db
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
+    db.create_session('s', source='telegram')
+
+    # owner 1: admit a plain uid: head (CLI send shape), claim it, then die (hard kill -> unknown).
+    first = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
+    first.sessions['s'] = LiveSession(source, 's')
+    first._schedule = lambda ref: None
+    head = admit_session_input(db, epoch=first.epoch, principal_id='uid:cli-caller',
+                               session_id='s', request_id='cli-send-1', payload={'text': 'HEAD'})
+    head_id = head['admission_id']
+    follower = await first.submit(
+        AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor,
+        Submission('follower', SessionRef('p', 's'), {'text': 'FOLLOWER'}, 'queue'))
+    claimed = claim_session_input(db, epoch=first.epoch, session_id='s')
+    assert claimed['admission_id'] == head_id
+
+    # owner 2 boots over the fenced unknown: the lost CLI turn settles with no human action.
+    second = await initialize_session_authority(runner, profile_id='p', instance_id='owner-2')
+    second.sessions['s'] = LiveSession(source, 's')
+    try:
+        assert _statuses(db)[head_id] == ('terminal', 'interrupted')
+        second._schedule(SessionRef('p', 's'))
+        live = second.sessions['s']
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert executed == ['FOLLOWER']
+        assert _statuses(db)[follower.admission_id] == ('terminal', 'completed')
+        # The notice names auto-settle + resend, not a manual /discard (that was the old, stuck copy).
+        notices = [m['content'] for m in db.get_messages('s') if m.get('display_kind') == 'failed_turn']
+        assert notices and 'automatically' in notices[0].lower(), notices
     finally:
         store.close_all_db_handles()
