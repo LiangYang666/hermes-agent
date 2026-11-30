@@ -1607,8 +1607,9 @@ class SessionAuthority:
                     row, first = await self._claim_next(ref, live)
                 except AuthorityRefusal as exc:
                     if exc.reason == 'unknown_execution':
-                        # An automation turn nobody is waiting on settles interrupted (GW-10); only a
-                        # person's lost turn keeps the FIFO paused for them to resolve.
+                        # An observerless turn (automation / fire-and-forget CLI send) settles
+                        # interrupted (GW-10, #123); a viewer/API/person turn keeps the FIFO
+                        # paused for its observer to resolve.
                         from gateway.session_unattended_unknown import settle_unattended_unknown
                         if await settle_unattended_unknown(self, ref):
                             continue
@@ -1690,8 +1691,9 @@ class SessionAuthority:
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
-            # An automation turn nobody waits on settles here, at the exit that fenced it (GW-10),
-            # so the followers already queued run in this drain; a person's turn still pauses.
+            # An observerless turn (automation / fire-and-forget CLI send) settles here, at the
+            # exit that fenced it (GW-10, #123), so the followers already queued run in this
+            # drain; a viewer/API/person turn still pauses for its observer.
             from gateway.session_unattended_unknown import settle_unattended_unknown
             if await settle_unattended_unknown(self, ref):
                 return None, 'settled_unknown'
