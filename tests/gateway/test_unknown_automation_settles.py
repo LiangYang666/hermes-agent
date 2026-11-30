@@ -1,12 +1,16 @@
-"""GW-10 (#139532) + #123: every ``unknown`` admission settles as interrupted, not just automation.
+"""GW-10 (#139532) + #123: an ``unknown`` turn with nobody left to answer it settles as interrupted.
 
 A turn lost across an owner restart is fenced ``unknown`` and used to pause the session's FIFO until
-a person clicked Discard. #123 decided that sending the next message IS the intent to drop the lost
-turn, so all of them now settle automatically at boot / on the drain — including a CLI or panel
-``session send`` (a plain ``uid:`` principal, which GW-10's is_unattended predicate missed). Real
-``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
+a person clicked Discard. #123 decided that sending the next message IS the intent to drop a lost
+turn — but only when it was dispatched fire-and-forget (a CLI / panel ``session send``: ``uid:``
+principal + bare ``uuid4().hex`` request_id, no observer to resolve it). A turn whose observer is
+still live — a native viewer turn, a local-worker compression replay, an API/Bot waiter, a Kanban
+dispatcher retry, automation — keeps its existing ``unknown``/pause contract instead: settling those
+would strand their waiters (released only by ``_pause``) and break their FIFO/retry guarantees.
+Real ``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
 """
 import queue
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -16,9 +20,52 @@ from gateway.session import SessionSource, SessionStore
 from gateway.session_authority import LiveSession, initialize_session_authority
 from gateway.session_contract import SessionRef, Submission
 from gateway.session_controls import AuthorityConnection
+from gateway.session_unattended_unknown import is_cli_panel_send, settle_candidates
 from hermes_state_keys import CRON_PRINCIPAL_ID
 from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions
 from tests.waiting import async_wait_until
+
+
+def _row(principal, request_id, status='unknown', **payload):
+    return {'principal_id': principal, 'request_id': request_id, 'status': status, 'payload': payload}
+
+
+def test_settle_candidates_gate_boundary():
+    """Locks the #123 narrow gate at the pure-function level: only automation and fire-and-forget
+    CLI sends settle; every observer-backed shape stays unknown. Mutation-proof boundary test."""
+    bare = uuid.uuid4().hex                       # classic Python CLI: uuid4().hex
+    dashed = str(uuid.uuid4())                    # panel / TUI: randomUUID()
+    cli = _row('uid:caller', bare)
+    assert is_cli_panel_send(cli) is True
+    assert settle_candidates([cli]) == [cli]
+
+    # Every observer-backed shape is left paused — none may be settled.
+    observer_backed = [
+        _row('uid:caller', dashed),                # panel/TUI viewer (dashed uuid)
+        _row('uid:caller', 'started'),             # native viewer turn (readable input_id)
+        _row('uid:caller', 'pressure-7'),          # local-worker compression replay
+        _row('uid:caller', 'kanban:card-1'),       # kanban dispatcher retry
+        _row('api', bare),                         # API observer
+        _row('human', bare),                       # person turn
+        _row('messaging:["x"]', bare),             # messaging delivery
+        _row('bot:relay', bare),                   # bot delivery
+        _row('hosted:run', bare),                  # hosted run
+    ]
+    assert settle_candidates(observer_backed) == []
+    assert not any(is_cli_panel_send(r) for r in observer_backed)
+
+    # A CLI-shaped row that is no longer fenced unknown is not a settlement candidate.
+    queued_cli = _row('uid:caller', bare, status='queued')
+    assert settle_candidates([queued_cli]) == []
+
+    # Automation keeps settling unchanged (GW-10), including its copy-note wording shape.
+    automation = [
+        _row('automation:agent:main', 'completion-1', local_automation_v1={'identity': 'p'}),
+        _row(CRON_PRINCIPAL_ID, 'cron:exec-1'),
+        _row('messaging:[null,"webhook","r"]', 'delivery-1',
+             native_text_v1={'webhook_delivery': {'deliver': 'log'}}),
+    ]
+    assert settle_candidates(automation) == automation
 
 
 class Peer:
@@ -90,9 +137,13 @@ async def _webhook_head(authority, _actor, _ref):
     return row['admission_id']
 
 
-async def _person_head(authority, actor, ref):
-    receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
-    return receipt.admission_id
+async def _cli_send_head(authority, _actor, _ref):
+    """A fire-and-forget CLI / panel `session send`: ``uid:`` principal + bare uuid request_id, no
+    viewer/observer. This is the only person-shaped turn #123 settles; a channel/native turn (an
+    observer-backed ``input_id``) still pauses and is covered by the pause-contract tests."""
+    row = admit_session_input(authority.db, epoch=authority.epoch, principal_id='uid:cli-caller',
+                              session_id='s', request_id=uuid.uuid4().hex, payload={'text': 'HEAD'})
+    return row['admission_id']
 
 
 def _statuses(db):
@@ -124,14 +175,15 @@ async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_persons_unknown_turn_auto_settles_and_fifo_moves_on(tmp_path, monkeypatch):
-    """#123: a person's lost turn (a CLI / panel `session send` carries the same uid principal) no
-    longer pauses the FIFO waiting for a human to click Discard. Sending the follower IS the intent
-    to drop the lost turn, so boot recovery settles it automatically and the follower runs."""
+async def test_a_cli_send_lost_turn_auto_settles_and_fifo_moves_on(tmp_path, monkeypatch):
+    """#123: a fire-and-forget CLI / panel `session send` (``uid:`` principal + bare uuid
+    request_id, no viewer) no longer pauses the FIFO waiting for a human to click Discard. Sending
+    the follower IS the intent to drop the lost turn, so boot recovery settles it automatically and
+    the follower runs. Observer-backed turns keep pausing — see the pause-contract tests."""
     executed = []
-    store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+    store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _cli_send_head)
     try:
-        # Boot recovery already settled the person's lost turn — no `unknown` left to pause on.
+        # Boot recovery already settled the CLI send's lost turn — no `unknown` left to pause on.
         assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
         notices = [m['content'] for m in authority.db.get_messages('s') if m.get('display_kind') == 'failed_turn']
         assert notices and ('closed automatically' in notices[0] or 'resend' in notices[0].lower()), notices
@@ -181,13 +233,13 @@ async def test_automation_fenced_unknown_in_this_owner_settles_on_the_drain(tmp_
 
 
 @pytest.mark.asyncio
-async def test_messaging_lost_turn_auto_settled_discard_is_noop(tmp_path, monkeypatch):
-    """Messaging: a person's lost turn is auto-settled at boot (#123), so by the time anyone looks
-    there is nothing to discard. `discard_lost_turns` stays idempotent (no double-settle) and the
-    follower already ran — the chat's /discard command remains a harmless no-op for this shape."""
+async def test_cli_send_lost_turn_auto_settled_discard_is_noop(tmp_path, monkeypatch):
+    """A fire-and-forget CLI/panel send's lost turn is auto-settled at boot (#123), so by the time
+    anyone looks there is nothing to discard. `discard_lost_turns` stays idempotent (no double-
+    settle) and the follower already ran — a manual /discard is a harmless no-op for this shape."""
     from gateway.slash_commands_session import discard_lost_turns
     executed = []
-    store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _person_head)
+    store, authority, head_id, _follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, _cli_send_head)
     try:
         assert _statuses(authority.db)[head_id] == ('terminal', 'interrupted')
         live = authority.sessions['s']
@@ -287,8 +339,11 @@ async def test_cli_panel_uid_principal_lost_turn_auto_settles(tmp_path, monkeypa
     first = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
     first.sessions['s'] = LiveSession(source, 's')
     first._schedule = lambda ref: None
+    # A real CLI/panel `session send` mints request_id=uuid.uuid4().hex (no route/observer marker);
+    # a native viewer / compression replay instead uses a human-readable input_id — that distinction
+    # is what keeps observer-backed uid: turns paused while this fire-and-forget one settles.
     head = admit_session_input(db, epoch=first.epoch, principal_id='uid:cli-caller',
-                               session_id='s', request_id='cli-send-1', payload={'text': 'HEAD'})
+                               session_id='s', request_id=uuid.uuid4().hex, payload={'text': 'HEAD'})
     head_id = head['admission_id']
     follower = await first.submit(
         AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor,
