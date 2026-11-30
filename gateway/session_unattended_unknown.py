@@ -21,6 +21,7 @@ Hermes transcript notice committed in the same transaction. No second recovery s
 from __future__ import annotations
 
 import logging
+import re
 from functools import partial
 
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
@@ -49,13 +50,55 @@ def is_chat_message(row) -> bool:
     return 'native_text_v1' in payload and not str(row.get('request_id') or '').startswith('hosted:')
 
 
+def has_result_record(store, admission_id: str) -> bool:
+    """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key)."""
+    from hermes_state_terminal import RESULT_PREFIX
+    return store.state_meta.get(RESULT_PREFIX + admission_id) is not None
+
+
+def has_external_retry(row) -> bool:
+    """A Kanban card attempt keeps the FIFO paused for its dispatcher's re-delivery."""
+    return str(row.get('request_id') or '').startswith('kanban:')
+
+
+def is_cli_panel_send(row) -> bool:
+    """A fire-and-forget CLI `session send` with nobody left to answer it (#123): a plain
+    ``uid:<uid>`` principal carrying a bare uuid4().hex request_id with no route/retry/viewer
+    marker. Panel/TUI turns use a dashed randomUUID() and keep a live Discard viewer, so they
+    are deliberately not matched here and keep the pause contract."""
+    return (str(row.get('principal_id') or '').startswith('uid:')
+            and not has_external_retry(row)
+            and bool(re.fullmatch(r'[0-9a-f]{32}', str(row.get('request_id') or ''))))
+
+
+def is_observerless(row) -> bool:
+    return is_unattended(row) or is_cli_panel_send(row)
+
+
+def settle_notice(store, row) -> str:
+    """The transcript copy for an automatically settled lost turn, by tier."""
+    from agent.turn_failure_copy import (
+        AUTO_SETTLED_LOST_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE, PARTIAL_FAILED_TURN_NOTICE,
+    )
+    if is_unattended(row):
+        return AUTOMATION_INTERRUPTED_NOTICE
+    return PARTIAL_FAILED_TURN_NOTICE if has_result_record(store, row['admission_id']) \
+        else AUTO_SETTLED_LOST_TURN_NOTICE
+
+
 def _settles_itself(row) -> bool:
-    return is_unattended(row) or is_chat_message(row)
+    return is_unattended(row) or is_chat_message(row) or is_cli_panel_send(row)
 
 
 def _notice(group):
-    from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE
-    return AUTOMATION_INTERRUPTED_NOTICE if all(map(is_unattended, group)) else LOST_CHAT_TURN_NOTICE
+    from agent.turn_failure_copy import (
+        AUTO_SETTLED_LOST_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE,
+    )
+    if all(map(is_unattended, group)):
+        return AUTOMATION_INTERRUPTED_NOTICE
+    if all(map(is_chat_message, group)):
+        return LOST_CHAT_TURN_NOTICE
+    return AUTO_SETTLED_LOST_TURN_NOTICE
 
 
 def _self_settling_unknown(records):
@@ -87,7 +130,10 @@ def settle_recovered_unattended(store, epoch) -> int:
     held_executions = {(r.target_session_id, r.owner_epoch, r.generation) for r in records if r.admission_id in held}
     records = [r for r in records if (r.target_session_id, r.owner_epoch, r.generation) not in held_executions]
     found = _self_settling_unknown(records)
-    unattended = [row for row, notice in found if notice == AUTOMATION_INTERRUPTED_NOTICE]
+    # Automation + observerless CLI sends cannot be answered by a person and settle at boot; a
+    # person's chat message settles later in its drain once its adapter can tell the chat.
+    unattended = [(row, settle_notice(store, row)) for row, _gnotice in found
+                  if is_unattended(row) or is_cli_panel_send(row)]
     executions = {(row['target_session_id'], row['owner_epoch'], row['generation']) for row, _notice in found}
     for record in records:
         if (record.target_session_id, record.owner_epoch, record.generation) not in executions:
@@ -96,12 +142,12 @@ def settle_recovered_unattended(store, epoch) -> int:
                            'lost turn, or /reset', record.target_session_id, record.admission_id,
                            store.scope.hermes_home_key)
     settled = 0
-    for row in unattended:
+    for row, notice in unattended:
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
-                                             generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
+                                             generation=row['generation'], notice=notice)
         except AuthorityRefusal as exc:
-            logger.warning('Lost automation admission %s left unknown: %s', row['admission_id'], exc.reason)
+            logger.warning('Lost unattended admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
         release_admission_media(store, row['admission_id'])
         settled += 1
@@ -238,7 +284,9 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     rows = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
     settled = False
     for row, notice in _self_settling_unknown(rows):
-        chat = not is_unattended(row)
+        chat = is_chat_message(row)
+        if is_cli_panel_send(row):
+            notice = settle_notice(store, row)
         try:
             # The single notice is scheduled from the shielded commit callback, with the committed
             # record, so cancelling this caller can never leave a settled turn with no notice.
@@ -246,7 +294,7 @@ async def settle_unattended_unknown(authority, ref) -> bool:
                 ref, row['admission_id'], row['generation'], notice=notice, owner_settle=chat,
                 on_commit=partial(_notify_committed, authority, ref, row, notice) if chat else None)
         except AuthorityRefusal as exc:
-            if chat and exc.reason == 'stale_generation':
+            if exc.reason == 'stale_generation':
                 settled = True  # another caller won this exact transition and owns its notice
                 continue
             logger.warning('Lost admission %s left unknown: %s', row['admission_id'], exc.reason)
