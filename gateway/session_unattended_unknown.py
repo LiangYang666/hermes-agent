@@ -1,29 +1,30 @@
-"""An ``unknown`` turn always has a default fate: it settles, nobody waits forever (#123).
+"""An ``unknown`` turn with nobody left to answer it settles automatically (#123).
 
 A turn lost across an owner restart is fenced ``unknown`` and pauses its session's FIFO, because
-historically only the person who sent it knew whether to resend it. That made every caller without
-a UI — a CLI `session send`, a cross-session dispatch, a script, a cron/webhook/Kanban delivery —
-wait forever: an unknown head blocks `require_idle`, and there was no timeout at all. The operator
-decided that sending a message IS the intent to discard the lost turn and resend, so ``unknown`` is
-no longer a resting state: it settles automatically, with no dialog and no stall.
+historically only the person who sent it knew whether to resend it. That made a fire-and-forget
+caller — a CLI `session send`, a cross-session dispatch, a script — wait forever: an unknown head
+blocks `require_idle`, and there was no timeout at all. The operator decided that sending a message
+IS the intent to discard the lost turn and resend, so a turn dispatched with no living observer
+settles automatically, with no dialog and no stall.
 
 Who submits a turn does NOT decide whether it can be settled — CLI delivery and a person typing in
-the editor share the same ``uid:<uid>`` principal. What matters is whether the turn produced a
-result. Three tiers, all automatic, differing only in copy:
+the editor share the same ``uid:<uid>`` principal. What matters is whether an observer is still live
+to resolve or Discard it. A viewer turn, a local-worker replay, an API/webhook/Bot waiter or a
+Kanban dispatcher retry keeps its ``unknown``/pause contract: its waiter is released by ``_pause``
+with ``unknown_execution``, never falsely settled here. Only the observerless, fire-and-forget
+shape (a classic CLI ``session send``: ``uid:`` + bare uuid request_id, no viewer) joins
+automation/cron/webhook in settling automatically. A panel/TUI turn keeps a live Discard viewer
+and stays paused.
 
-* never ran (no ``gateway.admission.result.v1.<id>`` record): a hard-kill residue with no output —
-  settle ``interrupted`` at once, tell the reader it was closed and can be resent;
-* ran with a result the current owner holds: commit the captured answer and settle (never replay);
-* ran with no live subscriber: settle on the next drain / at boot with a notice that says part of it
-  may have run — never throw the result away.
-
-Every path uses the same fenced resolution a person's Discard uses
+Both settled shapes use the same fenced resolution a person's Discard uses
 (``resolve_unknown_session_input``): terminal ``interrupted``, never requeued or replayed, with a
-Hermes transcript notice committed in the same transaction. No second recovery store.
+Hermes transcript notice committed in the same transaction. A captured result this owner holds is
+committed, never discarded. No second recovery store.
 """
 from __future__ import annotations
 
 import logging
+import re
 
 from hermes_state_keys import CRON_PRINCIPAL_ID
 
@@ -34,8 +35,8 @@ def is_unattended(row) -> bool:
     """True for an admission no person submitted (cron / automation / webhook / Kanban).
 
     Kept as the pure principal/payload predicate: it still distinguishes the *copy* of an
-    interrupted turn in ``session_settlement_recovery.owner_stop_notice``. It is NO LONGER the gate
-    for settling an ``unknown`` turn — #123 settles all of them; this only picks the wording.
+    interrupted turn in ``session_settlement_recovery.owner_stop_notice``. It is one of the two
+    settlement gates now (see ``settle_candidates``) — the other is the fire-and-forget CLI send.
     """
     principal = row.get('principal_id') or ''
     if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
@@ -54,7 +55,8 @@ def has_result_record(db, admission_id: str) -> bool:
 
     The durable, deterministic signal for "did the turn actually run": in the two independent
     samples in #123 it separated cleanly — 458 of 473 gracefully interrupted turns had it, both
-    hard-kill residues had none. Used only to pick the transcript copy; settling is unconditional.
+    hard-kill residues had none. Used only to pick the transcript copy of a turn already selected
+    for settlement; it never decides whether a turn settles.
     """
     from hermes_state_terminal import RESULT_PREFIX
     with db._read_ctx() as conn:
@@ -88,22 +90,58 @@ def has_external_retry(row) -> bool:
     return str(row.get('request_id') or '').startswith('kanban:')
 
 
+def is_cli_panel_send(row) -> bool:
+    """A fire-and-forget CLI `session send` with nobody left to answer it: a plain ``uid:``
+    principal AND a bare ``uuid4().hex`` request_id — the shape the classic Python CLI mints
+    (``submission_id=uuid.uuid4().hex`` in ``hermes_cli/gateway_agent.py``; via
+    ``session_controls.py`` ``request_id = submission_id or input_id`` and the control-socket
+    actor's ``uid:<uid>`` subject). Bare hex with no route / retry / viewer marker is the
+    permanent-stall shape #123 fixes: no Discard viewer, no API poll/re-resolve, no dispatcher
+    retry, and — crucially — no process-local ``authority.waiters`` entry (the CLI fan-out
+    publishes completion to its viewer; it never parks an HTTP/delivery waiter).
+
+    Why the request_id guard is essential, and why only bare hex:
+      * A panel / TUI turn is NOT this shape. It uses ``randomUUID()`` (dashed 36-char), or a
+        prefixed channel id, AND it keeps a live viewer subscription (browser with a Discard
+        button). That is an observer-backed turn: it must stay ``unknown`` and PAUSE for its
+        viewer to resolve/Discard — settling it would steal the viewer's decision. The regex
+        deliberately does not match dashed/prefixed ids, so panel turns keep their contract.
+      * A native viewer turn / local-worker compression replay also carries a ``uid:`` principal
+        (an interactive WebSocket client's ``actor.subject``) but uses a human-readable input_id
+        (``started``, ``pressure-7``) — those keep pausing too.
+      * A person turn through a channel keeps its own principal (``human`` / ``api`` / ``native`` /
+        messaging tuple), never ``uid:``.
+    Settling any of these observers' turns would strand their waiters (``authority.waiters`` is
+    released only by ``_pause``) or their viewer — exactly the regression this narrow gate avoids.
+    """
+    return (str(row.get('principal_id') or '').startswith('uid:')
+            and not has_external_retry(row)
+            and bool(re.fullmatch(r'[0-9a-f]{32}', str(row.get('request_id') or ''))))
+
+
 def settle_candidates(rows):
-    """Lost turns #123 settles automatically: every unknown that has no *live* external retry
-    contract. Two kinds keep their current behaviour:
-      * automation / cron / webhook / Kanban-WITH-marker → already auto-settled by ``is_unattended``;
-      * a Kanban card WITHOUT a marker (upgrade compat) → keeps pausing for the dispatcher's exact
-        payload retry.
-    A plain CLI / panel `session send` (`uid:` principal, uuid request_id) has no retry path, so it
-    must settle — that is the permanent-stall shape #123 fixes."""
+    """The only ``unknown`` turns settled automatically on drain / at boot (#123).
+
+    Two shapes, both with NO living observer to resolve or Discard them:
+      * automation / cron / webhook / Kanban-WITH-marker → ``is_unattended`` (GW-10, unchanged);
+      * a fire-and-forget CLI `session send` → ``uid:`` principal + bare ``uuid4().hex`` request_id,
+        no retry/viewer marker (the #123 stall fix). A panel/TUI turn is deliberately NOT here: it
+        is viewer-backed (dashed/prefixed id + a live Discard viewer) and keeps pausing.
+
+    Everything else stays ``unknown`` and PAUSES its FIFO: a person turn with a waiter, a viewer
+    subscription or a pollable recovery (``human`` / ``api`` / ``native`` / messaging / Kanban
+    dispatcher retry). Those keep the existing contract — their observer gets ``unknown_execution``
+    via ``_pause`` and can resolve or Discard. This is the narrow reading of "sending IS the intent
+    to discard": it applies only when a turn was dispatched with nobody left to answer it."""
     return [row for row in rows if row['status'] == 'unknown'
-            and (is_unattended(row) or not has_external_retry(row))]
+            and (is_unattended(row) or is_cli_panel_send(row))]
 
 
 def settle_recovered_unattended(db, epoch) -> int:
     """Boot recovery, right after ``recover_session_inputs`` fenced lost turns ``unknown`` and before
-    any FIFO is scheduled: settle every lost turn, not just automation ones (#123). Synchronous;
-    runs off the owner loop."""
+    any FIFO is scheduled: settle the observerless ones per ``settle_candidates`` — automation and
+    fire-and-forget CLI sends, not the panel/person turns whose viewer is still live (#123).
+    Synchronous; runs off the owner loop."""
     from gateway.session_ingress_media import release_admission_media
     from gateway.session_results import close_discarded_turn
     from hermes_state_runtime import RuntimeStoreError, _row, resolve_unknown_session_input
@@ -131,9 +169,10 @@ def settle_recovered_unattended(db, epoch) -> int:
 
 async def settle_unattended_unknown(authority, ref) -> bool:
     """The drain found an ``unknown`` head (fenced in this owner, e.g. a lost managed worker):
-    settle it through the owner's resolution — including a person's CLI/panel-dispatched turn (#123).
-    True when any settled, so the drain re-reads its FIFO instead of pausing; a captured result this
-    owner holds is committed by ``resolve_unknown_as_owner``, never discarded."""
+    settle it through the owner's resolution only if it is observerless per ``settle_candidates``
+    — automation or a fire-and-forget CLI send (#123). A viewer-backed panel/person turn returns
+    False and the drain pauses instead. True when any settled, so the drain re-reads its FIFO; a
+    captured result this owner holds is committed by ``resolve_unknown_as_owner``, never discarded."""
     import asyncio
 
     from hermes_state_runtime import RuntimeStoreError, list_session_admissions
