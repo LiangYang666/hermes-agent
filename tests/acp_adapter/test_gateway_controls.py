@@ -31,7 +31,7 @@ async def test_cancel_uses_observed_generation_and_mutations_fail_explicitly(tmp
     agent._admissions["shared"] = "adm-1"
     with pytest.raises(GatewayClientError, match="stale_generation"):
         await agent.cancel("shared")
-    assert calls[0] == ("prompt.cancel", {"session_id": "shared", "admission_ids": ["adm-1"]})
+    assert calls == [("prompt.receipt", {"session_id": "shared", "admission_id": "adm-1"})]
     calls.clear()
     # Model changes are prepared canonical mutations: a stale authority answer propagates
     # verbatim instead of being retried through any alternate writer.
