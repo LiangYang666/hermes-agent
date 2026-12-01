@@ -482,8 +482,21 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     async def _cancel_admission(self, session_id, admission_id):
         client = await self._client()
-        # Cancel our own admission; another surface's running turn is not ours to
-        # interrupt. Only when our admission is the one executing do we interrupt.
+        receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
+        status = receipt["status"]
+        # #126: prompt.cancel WITHDRAWS a queued admission; it does not stop the turn the
+        # operator can see. An `unknown` receipt is the same class: it may be a turn lost by a
+        # restart, never something this cancel should silently drop. Stop the visible turn
+        # instead, with the same one-shot generation fence used for a foreign turn. Never
+        # silently withdraw the input in either state.
+        if status in ("queued", "unknown"):
+            await self._interrupt_session_generation(session_id, required=True)
+            return
+        if status != "started":
+            # Already settled (terminal), or no claim of ours to stop: idempotent no-op.
+            return
+        # Our admission is the one executing. Cancel it; only a stale-generation answer means
+        # it settled between the receipt and here — re-read THIS admission, never a successor.
         try:
             await client.rpc("prompt.cancel", session_id=session_id, admission_id=admission_id)
         except GatewayClientError as exc:
@@ -526,16 +539,23 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         have been claimed by a background notice, a scheduled job, or another viewer. Stop belongs
         to the SESSION, not to whoever happened to submit the prompt, so returning silently here
         left the cockpit reporting a stop that never happened (issue #108).
+        """
+        await self._interrupt_session_generation(session_id, required=False)
 
-        The generation is read ONCE, before the call: the operator aimed at the turn they could see,
-        and ``session.interrupt`` is a generation fence on purpose. Re-reading after a
-        ``stale_generation`` would aim the retry at the turn that REPLACED it — killing a stranger's
-        fresh work instead of the one that was asked about, which is exactly the substitution
-        ``_cancel_admission`` forbids. A stale answer means the turn the operator wanted gone is
-        already gone, so silence is the correct report.
+    async def _interrupt_session_generation(self, session_id, *, required):
+        """Interrupt the generation this viewer can see, read ONCE, never re-aimed.
+
+        The operator aimed at the turn they could see running, so ``session.interrupt`` is a
+        generation fence on purpose. Re-reading after ``stale_generation`` would aim the retry at
+        the turn that REPLACED it — killing a stranger's fresh work instead of the one asked about.
+        A stale answer means the wanted turn is already gone; ``required`` only changes the
+        no-generation case: a queued admission with nothing running must say so rather than fall
+        back to withdrawing the queued input.
         """
         generation = (self._snapshots.get(session_id) or {}).get("execution_generation")
         if generation is None:
+            if required:
+                raise GatewayClientError("nothing_to_stop")
             return
         client = await self._client()
         try:
