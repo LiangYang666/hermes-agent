@@ -545,15 +545,43 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     async def _cancel_admission(self, session_id, admission_id):
         client = await self._client()
-        # Cancel our own admission on the owner; another surface's running turn is not ours to
-        # interrupt. Never escalate a ``stale_generation`` refusal to ``session.interrupt``: the
-        # owner already interrupts when this admission owns the started turn, and refuses with
-        # ``stale_generation`` when it already settled or was steered into another surface's turn.
+        receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
+        status = receipt.get("status") if isinstance(receipt, dict) else None
+        # #126: prompt.cancel WITHDRAWS a queued admission; it does not stop the turn the
+        # operator can see. An `unknown` receipt is the same class: it may be a turn lost by a
+        # restart, never something this cancel should silently drop. Stop the visible turn
+        # instead, with the same one-shot generation fence used for a foreign turn. Never
+        # silently withdraw the input in either state.
+        if status in ("queued", "unknown"):
+            await self._interrupt_session_generation(session_id, required=True)
+            return
+        if status == "terminal":
+            # Already settled, or no claim of ours to stop: idempotent no-op.
+            return
+        # Our admission is the one executing (or an older owner that did not answer the receipt).
+        # Cancel it; only a stale-generation answer means it settled between the receipt and here —
+        # re-read THIS admission, never a successor.
         try:
             await client.rpc("prompt.cancel", session_id=session_id, admission_id=admission_id)
         except GatewayClientError as exc:
             if str(exc) != "stale_generation":
                 raise
+            receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
+            if receipt.get("status") != "started":
+                return
+            try:
+                await client.rpc("session.interrupt", session_id=session_id,
+                                 execution_generation=receipt["execution_generation"])
+            except GatewayClientError as interrupt_exc:
+                if str(interrupt_exc) != "stale_generation":
+                    raise
+                # The exact admission may have settled between the receipt and interrupt.
+                # Re-read that admission only; never substitute the session's current
+                # generation, which could already belong to a successor.
+                settled = await client.rpc(
+                    "prompt.receipt", session_id=session_id, admission_id=admission_id)
+                if settled.get("status") != "terminal":
+                    raise
 
     @staticmethod
     def _discard_input(mapping: dict[str, set], session_id: str, item: object) -> None:
@@ -660,6 +688,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 # Stop belongs to the SESSION, not to whoever submitted the prompt (#108).
                 await self._cancel_foreign_turn(session_id)
             return
+        # #126: a single held admission cancelled with no in-flight input is checked by receipt
+        # first — a queued/unknown admission must stop the visible turn instead of silently
+        # withdrawing the operator's message; a terminal one is a no-op. Batch paths (multiple
+        # admissions or an in-flight input_id) keep the owner's queued-first cancel contract.
+        if foreign_turn and len(owned) == 1 and not input_ids:
+            await self._cancel_admission(session_id, owned[0])
+            return
         client = await self._client()
         params: dict[str, object] = {"session_id": session_id}
         if input_ids:
@@ -752,22 +787,24 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         return CloseSessionResponse()
 
     async def _cancel_foreign_turn(self, session_id):
-        """Stop a turn THIS viewer did not admit (#108).
+        """Stop a turn THIS viewer did not admit (#108)."""
+        await self._interrupt_session_generation(session_id, required=False)
 
-        A gateway-owned session outlives any one surface: the turn the operator can see running may
-        have been claimed by a background notice, a scheduled job, or another viewer. Stop belongs
-        to the SESSION, not to whoever happened to submit the prompt, so returning silently here
-        left the cockpit reporting a stop that never happened (issue #108).
+    async def _interrupt_session_generation(self, session_id, *, required):
+        """Interrupt the generation this viewer can see, read ONCE, never re-aimed (#108, #126).
 
-        The generation is read ONCE, before the call: the operator aimed at the turn they could see,
-        and ``session.interrupt`` is a generation fence on purpose. Re-reading after a
-        ``stale_generation`` would aim the retry at the turn that REPLACED it — killing a stranger's
-        fresh work instead of the one that was asked about, which is exactly the substitution
-        ``_cancel_admission`` forbids. A stale answer means the turn the operator wanted gone is
-        already gone, so silence is the correct report.
+        The operator aimed at the turn they could see running, and ``session.interrupt`` is a
+        generation fence on purpose. Re-reading after ``stale_generation`` would aim the retry at
+        the turn that REPLACED it — killing a stranger's fresh work instead of the one asked about,
+        which is exactly the substitution ``_cancel_admission`` forbids. A stale answer means the
+        wanted turn is already gone, so silence is the correct report. ``required`` only changes the
+        no-generation case: a queued admission with nothing running must say so rather than fall
+        back to withdrawing the queued input.
         """
         generation = (self._snapshots.get(session_id) or {}).get("execution_generation")
         if generation is None:
+            if required:
+                raise GatewayClientError("nothing_to_stop")
             return
         client = await self._client()
         try:
