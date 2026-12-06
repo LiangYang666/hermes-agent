@@ -119,11 +119,10 @@ async def tool_inventory(connection, ref, params):
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise RuntimeStoreError('invalid_params')
     authority = connection.authority
-    # Same resolution as session.stats: this is an INTERNAL gateway-client read at session attach,
-    # not a dashboard operator RPC. Requiring 'session:read' via authorize() would reject the gateway
-    # actor on an owner-owned LOCAL session (subject mismatch); the read is read-only and keyed by
-    # session_id, so resolve() is the correct, non-privileged gate here.
-    await authority.resolve(connection.actor, ref)
+    # Same gate as session.stats and the other ancillary reads: an internal gateway-client read at
+    # session attach. authorize() (not a bare resolve) also checks any explicit profile against the
+    # owner's home, matching show_tools; the ACP caller sends no profile, so this never rejects it.
+    authorize(connection, ref, params, 'session:read')
     if ref.session_id not in authority.sessions:
         raise RuntimeStoreError('not_found')
     from gateway.session_authorities import owner_scope
@@ -147,7 +146,7 @@ async def tool_inventory(connection, ref, params):
                     oneshot=policy is not None and policy.source == 'oneshot')
             tools = model_tools.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled,
                                                      quiet_mode=True, skip_tool_search_assembly=True)
-        return {'tools': build_tool_inventory(tools)}
+        return build_tool_inventory(tools)
     return await asyncio.to_thread(build)
 
 

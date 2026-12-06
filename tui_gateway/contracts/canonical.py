@@ -56,6 +56,33 @@ canonical_method("prompt.receipt", params=PromptReceiptParams, result=PromptRece
                  doc="Current receipt of one admission the caller submitted (or controls).")
 
 
+# ── tool inventory (the cockpit's usage-preview detail) ───────────────────────────────────────
+
+
+class ToolSchemaParams(Params):
+    session_id: str
+
+
+class ToolInventoryRow(Result):
+    """One tool the owner advertises for a session: name, description (truncated), full JSON
+    ``inputSchema``, and ``server`` only for MCP tools (derived from ``mcp__<server>__<tool>``)."""
+
+    name: str
+    kind: str
+    server: str | None = None
+    description: str = ""
+    inputSchema: JsonValue = {}
+
+
+class ToolsSchemaResult(Result):
+    tools: list[ToolInventoryRow]
+    truncated: bool = False
+
+
+canonical_method("tools.schema", params=ToolSchemaParams, result=ToolsSchemaResult,
+                 doc="The session's enabled tools with full input schemas, for the cockpit's usage preview.")
+
+
 class PromptCancelParams(Params):
     session_id: str
     admission_id: str

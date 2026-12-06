@@ -4735,6 +4735,21 @@ export interface CanonicalSessionRef {
   profile_id: string
   session_id: string
 }
+export interface ToolSchemaParams {
+  session_id: string
+}
+export interface ToolsSchemaResult {
+  tools: ToolInventoryRow[]
+  truncated?: boolean
+}
+/** One tool the owner advertises for a session: name, description (truncated), full JSON ``inputSchema``, and ``server`` only for MCP tools (derived from ``mcp__<server>__<tool>``). */
+export interface ToolInventoryRow {
+  name: string
+  kind: string
+  server?: string | null
+  description?: string
+  inputSchema?: unknown
+}
 export interface PromptCancelParams {
   session_id: string
   admission_id: string
@@ -7013,6 +7028,8 @@ export interface CanonicalRpcMethods {
   'session.steer': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
   /** Ink ``!cmd`` / ``{!cmd}`` on the shared owner: one safe command for a local session, in its frozen launch cwd (``gateway/session_shell.py``). */
   'shell.exec': { params: CanonicalShellExecParams; result: ShellExecResult }
+  /** The session's enabled tools with full input schemas, for the cockpit's usage preview. */
+  'tools.schema': { params: ToolSchemaParams; result: ToolsSchemaResult }
   /** Adopt a registered execution after verifying the live producer claim. */
   'worker.adopt': { params: WorkerScopeParams; result: WorkerExecution }
   /** Sequence-fenced typed persistence write from an adopted worker. */
@@ -7068,6 +7085,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.stats',
   'session.steer',
   'shell.exec',
+  'tools.schema',
   'worker.adopt',
   'worker.persist',
   'worker.register'
