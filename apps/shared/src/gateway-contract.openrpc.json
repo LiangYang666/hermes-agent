@@ -49135,6 +49135,47 @@
         "title": "ToolGeneratingPayload",
         "type": "object"
       },
+      "ToolInventoryRow": {
+        "additionalProperties": false,
+        "description": "One tool the owner advertises for a session: name, description (truncated), full JSON\n``inputSchema``, and ``server`` only for MCP tools (derived from ``mcp__<server>__<tool>``).",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "server": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Server"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "inputSchema": {
+            "default": {},
+            "title": "Inputschema"
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "title": "ToolInventoryRow",
+        "type": "object"
+      },
       "ToolLabel": {
         "additionalProperties": false,
         "description": "``tools.tool_labels.ToolLabel`` \u2014 what one call executed through the tool_search bridge is,\nin words. Clients render ``text`` (or ``app``/``action`` in their own columns) and never parse\nthe tool name themselves.",
@@ -49286,6 +49327,20 @@
           "progress"
         ],
         "title": "ToolProgressPayload",
+        "type": "object"
+      },
+      "ToolSchemaParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "ToolSchemaParams",
         "type": "object"
       },
       "ToolShowRow": {
@@ -49551,6 +49606,28 @@
           "unknown"
         ],
         "title": "ToolsConfigureResult",
+        "type": "object"
+      },
+      "ToolsSchemaResult": {
+        "additionalProperties": false,
+        "properties": {
+          "tools": {
+            "items": {
+              "$ref": "#/components/schemas/ToolInventoryRow"
+            },
+            "title": "Tools",
+            "type": "array"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "tools"
+        ],
+        "title": "ToolsSchemaResult",
         "type": "object"
       },
       "ToolsShowResult": {
@@ -54102,6 +54179,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ShellExecResult"
+        }
+      }
+    },
+    {
+      "name": "tools.schema",
+      "summary": "The session's enabled tools with full input schemas, for the cockpit's usage preview.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/ToolSchemaParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ToolsSchemaResult"
         }
       }
     },
