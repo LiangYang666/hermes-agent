@@ -140,11 +140,10 @@ async def tool_inventory(connection, ref, params):
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
         raise RuntimeStoreError('invalid_params')
     authority = connection.authority
-    # Same resolution as session.stats: this is an INTERNAL gateway-client read at session attach,
-    # not a dashboard operator RPC. Requiring 'session:read' via authorize() would reject the gateway
-    # actor on an owner-owned LOCAL session (subject mismatch); the read is read-only and keyed by
-    # session_id, so resolve() is the correct, non-privileged gate here.
-    await authority.resolve(connection.actor, ref)
+    # Same gate as session.stats and the other ancillary reads: an internal gateway-client read at
+    # session attach. authorize() (not a bare resolve) also checks any explicit profile against the
+    # owner's home, matching show_tools; the ACP caller sends no profile, so this never rejects it.
+    authorize(connection, ref, params, 'session:read')
     if ref.session_id not in authority.sessions:
         raise RuntimeStoreError('not_found')
     from gateway.session_authorities import owner_scope
@@ -153,9 +152,9 @@ async def tool_inventory(connection, ref, params):
     agent = authority.agent(ref)
 
     def build():
-        import model_tools
+        from tools import schemas as tool_schemas
         from agent.skill_utils import parse_config_string_list
-        from toolsets import session_disabled_toolsets
+        from tools.toolsets import session_disabled_toolsets
         with owner_scope(authority):
             if agent is not None:
                 enabled, disabled = getattr(agent, 'enabled_toolsets', None), getattr(agent, 'disabled_toolsets', None)
@@ -166,9 +165,9 @@ async def tool_inventory(connection, ref, params):
                     (config.get('agent') or {}).get('disabled_toolsets')) or None,
                     policy.platform if policy is not None else 'cli',
                     oneshot=policy is not None and policy.source == 'oneshot')
-            tools = model_tools.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled,
-                                                     quiet_mode=True, skip_tool_search_assembly=True)
-        return {'tools': build_tool_inventory(tools)}
+            tools = tool_schemas.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled,
+                                                       quiet_mode=True, skip_tool_search_assembly=True)
+        return build_tool_inventory(tools)
     return await asyncio.to_thread(build)
 
 
