@@ -658,6 +658,9 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 )
         self._schedule_available_commands_update(state.session_id)
         self._schedule_soon(lambda: self._send_usage_update(state))
+        _tools = getattr(getattr(state, "agent", None), "tools", None)
+        if isinstance(_tools, list):
+            self._schedule_soon(lambda: self._send_tool_inventory_update(state.session_id, _tools))
         return {
             "models": self._build_model_state(state),
             "modes": self._session_modes(state),
