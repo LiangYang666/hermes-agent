@@ -104,20 +104,28 @@ def make_project_skills_update(root: str, count: int) -> Any:
     return update
 
 
-def make_tool_inventory_update(tools: Any) -> Any | None:
+def make_tool_inventory_update(inventory: Any) -> Any | None:
     """The enabled tools' schemas as one ACP frame the cockpit caches for its usage preview.
 
     Same extension door as the status/background/skills notices — an empty thought chunk with a
     ``kind`` of its own in ``_meta.hermes`` — so a client that does not know the key renders nothing
-    (an empty thought) and the transcript is untouched. ``tools`` is the ``tools.schema`` gateway
-    RPC result: ``[{name, kind, server?, description, inputSchema}, ...]``. A payload that large is
-    state, not a sentence, so it is safe to replace wholesale on every attach.
+    (an empty thought) and the transcript is untouched. ``inventory`` is the
+    ``tools.schema`` result: ``{"tools": [...], "truncated": bool}``; a bare tool list is accepted
+    for older callers. A payload that large is state, not a sentence, so it is safe to replace
+    wholesale on every attach.
     """
+    if isinstance(inventory, dict):
+        tools = inventory.get("tools")
+        truncated = bool(inventory.get("truncated"))
+    elif isinstance(inventory, list):
+        tools, truncated = inventory, False
+    else:
+        return None
     if not isinstance(tools, list):
         return None
     import acp as _acp
     update = _acp.update_agent_thought_text("")
-    update.field_meta = {"hermes": {"kind": "tool_inventory", "tools": tools}}
+    update.field_meta = {"hermes": {"kind": "tool_inventory", "tools": tools, "truncated": truncated}}
     return update
 
 

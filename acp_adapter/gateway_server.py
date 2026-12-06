@@ -376,16 +376,21 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         try:
             result = await (await self._client()).rpc("tools.schema", session_id=session_id)
         except Exception:
-            logger.debug("tool inventory read for %s refused", session_id, exc_info=True)
+            # Best-effort, but loud enough to notice: a permanently failing preview should not be
+            # invisible at INFO/WARNING. Attach itself never fails because of this.
+            logger.warning("tool inventory read for %s refused; preview has no schemas", session_id, exc_info=True)
             return
-        tools = (result or {}).get("tools") if isinstance(result, dict) else None
-        update = make_tool_inventory_update(tools)
+        inventory = result if isinstance(result, dict) and isinstance(result.get("tools"), list) else None
+        if inventory is None:
+            logger.warning("tool inventory read for %s returned no tools list", session_id)
+            return
+        update = make_tool_inventory_update(inventory)
         if update is None or self._conn is None:
             return
         try:
             await self._conn.session_update(session_id=editor_id, update=update)
         except Exception:
-            logger.debug("tool inventory frame for %s not delivered", session_id, exc_info=True)
+            logger.warning("tool inventory frame for %s not delivered", session_id, exc_info=True)
 
     async def _notify_project_skills(self, session_id, editor_id, cwd):
         """Say, once per attach, that this repo ships skills the agent is NOT loading (#32).
