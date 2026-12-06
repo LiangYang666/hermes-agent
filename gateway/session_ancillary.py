@@ -31,6 +31,7 @@ def handlers(connection):
         'process.stop': partial(stop_processes, connection),
         'process.kill': partial(kill_process, connection), 'reload.mcp': partial(reload_mcp, connection),
         'file.attach': partial(attach_file, connection), 'tools.show': partial(show_tools, connection),
+        'tools.schema': partial(tool_inventory, connection),
         'skills.reload': partial(reload_skills, connection),
         **{name: partial(subagent_control, connection, steer=name == 'subagent.steer')
            for name in ('subagent.steer', 'subagent.interrupt')}}
@@ -104,6 +105,51 @@ async def show_tools(connection, ref, params):
                     {'name': name, 'description': desc})
         return {'sections': [{'name': n, 'tools': rows} for n, rows in sorted(sections.items())],
                 'total': len(tools or [])}
+    return await asyncio.to_thread(build)
+
+
+async def tool_inventory(connection, ref, params):
+    """``tools.schema``: the session's enabled tools with their FULL input schemas, for an editor
+    that shows a "recently used tools" preview and opens a tool's parameter shape on click.
+
+    Same owner-side catalog as ``show_tools`` (MCP + plugin tools live in the owner, not the
+    gateway), but the rows keep ``parameters`` (the JSON input schema) and the MCP server instead of
+    the first description sentence. Read-only and authorized like the other ancillary reads. The ACP
+    adapter calls this once at session attach and projects it to the client as a ``_meta`` frame.
+    """
+    from gateway.tool_inventory_projection import build_tool_inventory
+    if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
+        raise RuntimeStoreError('invalid_params')
+    authority = connection.authority
+    # Same resolution as session.stats: this is an INTERNAL gateway-client read at session attach,
+    # not a dashboard operator RPC. Requiring 'session:read' via authorize() would reject the gateway
+    # actor on an owner-owned LOCAL session (subject mismatch); the read is read-only and keyed by
+    # session_id, so resolve() is the correct, non-privileged gate here.
+    await authority.resolve(connection.actor, ref)
+    if ref.session_id not in authority.sessions:
+        raise RuntimeStoreError('not_found')
+    from gateway.session_authorities import owner_scope
+    from gateway.session_policy import policy_for_source
+    policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)
+    agent = authority.agent(ref)
+
+    def build():
+        import model_tools
+        from agent.skill_utils import parse_config_string_list
+        from toolsets import session_disabled_toolsets
+        with owner_scope(authority):
+            if agent is not None:
+                enabled, disabled = getattr(agent, 'enabled_toolsets', None), getattr(agent, 'disabled_toolsets', None)
+            else:
+                config = policy.config(authority, secrets=False) if policy is not None else {}
+                enabled = list(policy.current_toolsets(config)) if policy is not None else None
+                disabled = session_disabled_toolsets(parse_config_string_list(
+                    (config.get('agent') or {}).get('disabled_toolsets')) or None,
+                    policy.platform if policy is not None else 'cli',
+                    oneshot=policy is not None and policy.source == 'oneshot')
+            tools = model_tools.get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled,
+                                                     quiet_mode=True, skip_tool_search_assembly=True)
+        return {'tools': build_tool_inventory(tools)}
     return await asyncio.to_thread(build)
 
 

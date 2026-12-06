@@ -360,10 +360,32 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             await self._conn.session_update(session_id=editor_id, update=available_commands_update())
             await self._project_usage(session_id, editor_id,
                                       await (await self._client()).rpc("session.stats", session_id=session_id))
+            await self._project_tool_inventory(session_id, editor_id)
         except Exception:
             # Boundary: a detached editor or a refused read is not the attach's failure.
             logger.debug("ACP post-attach notices for %s not delivered", session_id, exc_info=True)
         await self._notify_project_skills(session_id, editor_id, (info or {}).get("cwd"))
+
+    async def _project_tool_inventory(self, session_id, editor_id):
+        """Push the enabled tools' schemas once so a cockpit can show a tool's parameter shape on
+        click. The gateway itself cannot read the catalog (MCP/plugin tools live in the owner), so
+        the read goes through the owner's ``tools.schema`` RPC. Best-effort: a refused/large read
+        only means the preview has no schema, never a failed attach.
+        """
+        from acp_adapter.events import make_tool_inventory_update
+        try:
+            result = await (await self._client()).rpc("tools.schema", session_id=session_id)
+        except Exception:
+            logger.debug("tool inventory read for %s refused", session_id, exc_info=True)
+            return
+        tools = (result or {}).get("tools") if isinstance(result, dict) else None
+        update = make_tool_inventory_update(tools)
+        if update is None or self._conn is None:
+            return
+        try:
+            await self._conn.session_update(session_id=editor_id, update=update)
+        except Exception:
+            logger.debug("tool inventory frame for %s not delivered", session_id, exc_info=True)
 
     async def _notify_project_skills(self, session_id, editor_id, cwd):
         """Say, once per attach, that this repo ships skills the agent is NOT loading (#32).

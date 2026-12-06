@@ -86,6 +86,19 @@ class SlashCommandsMixin:
         )
         await self._send(session_id, update, fail_msg="Failed to advertise ACP slash commands for session %s")
 
+    async def _send_tool_inventory_update(self, session_id: str, tools: list) -> None:
+        """Push the enabled tools' schemas once as a ``_meta.hermes`` frame (the usage-preview
+        detail source). Same extension door as status/background notices; unknown clients ignore it.
+        """
+        if not self._conn:
+            return
+        from acp_adapter.events import make_tool_inventory_update
+        from gateway.tool_inventory_projection import build_tool_inventory
+        update = make_tool_inventory_update(build_tool_inventory(tools))
+        if update is None:
+            return
+        await self._send(session_id, update, fail_msg="Failed to advertise ACP tool inventory for session %s")
+
     def _schedule_available_commands_update(self, session_id: str) -> None:
         self._schedule_soon(lambda: self._send_available_commands_update(session_id))
 
