@@ -138,14 +138,14 @@ async def tool_inventory(connection, ref, params):
     """
     from gateway.tool_inventory_projection import build_tool_inventory
     if set(params) - {'session_id', 'profile'} or not isinstance(ref.session_id, str) or not ref.session_id:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     authority = connection.authority
     # Same gate as session.stats and the other ancillary reads: an internal gateway-client read at
     # session attach. authorize() (not a bare resolve) also checks any explicit profile against the
     # owner's home, matching show_tools; the ACP caller sends no profile, so this never rejects it.
     authorize(connection, ref, params, 'session:read')
     if ref.session_id not in authority.sessions:
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
     from gateway.session_authorities import owner_scope
     from gateway.session_policy import policy_for_source
     policy = policy_for_source(authority.runner, authority.sessions[ref.session_id].source)

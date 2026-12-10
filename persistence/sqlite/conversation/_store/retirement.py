@@ -15,6 +15,11 @@ RETIRED_PREFIX = 'gateway.retired_session.v1.'
 
 VIEWER_CLOSE_PREFIX = 'gateway.viewer_close.v1:'
 
+# The API Responses chain's carrier mark (``gateway/session_api_turn.py``: a store snapshot the
+# transcript cannot carry). Retiring a session drops its mark with the rest of its per-session
+# state, so a same-id successor never inherits a snapshot that was never its own.
+API_CHAIN_CARRIER_PREFIX = 'api.chain_store_carrier.'
+
 
 def retired_in(conn, session_id):
     return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + session_id,)).fetchone() is not None
@@ -254,6 +259,7 @@ def retire_routes(conn, session_ids, *, expiring=()):
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.prompts.v1.' + sid,))
+        conn.execute('DELETE FROM state_meta WHERE key=?', (API_CHAIN_CARRIER_PREFIX + sid,))
         # The chat's provider-outage records, one per route, on the key index. The route digest holds no ':', so a
         # key with one after the prefix belongs to another chat whose id starts with '<sid>:'.
         outage_prefix = PROVIDER_OUTAGE_PREFIX + sid + ':'

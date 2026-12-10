@@ -67,10 +67,18 @@ def is_room_member_turn(row) -> bool:
 
 def _untold(row) -> bool:
     """No chat to tell: an automation, or a room turn whose room shows the outcome itself."""
+    return is_unattended(row) or is_room_member_turn(row)
 
 
 def has_result_record(store, admission_id: str) -> bool:
-    """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key)."""
+    """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key).
+
+    The durable, deterministic signal for "did the turn actually run": in the two independent
+    samples in #123 it separated cleanly — 458 of 473 gracefully interrupted turns had it, both
+    hard-kill residues had none. Used only to pick the transcript copy of a turn already selected
+    for settlement; it never decides whether a turn settles. *store* is the profile's persistence
+    handle: the state_meta repository is the door, never a raw connection.
+    """
     from hermes_state_terminal import RESULT_PREFIX
     return store.state_meta.get(RESULT_PREFIX + admission_id) is not None
 

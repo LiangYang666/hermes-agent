@@ -15,8 +15,12 @@ import shlex
 import sys
 import time
 
-import tools.process_registry as module
-from tools.process_registry import ProcessRegistry, ProcessSession
+import terminal_backends.process_registry as backend
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+# The registry itself moved to ``terminal_backends.process_registry`` in 1.0 (the ``tools`` path is
+# a blocked re-export shim). The tool handler and the access check each hold their own module-level
+# ``process_registry``, so a test registry has to be installed in both.
+from tools import process_manage_tool as module
 
 
 def _spawn(registry: ProcessRegistry, owner: str = "owner-1", notify: bool = True):
@@ -49,8 +53,8 @@ def _notices_for(session_id: str) -> list[dict]:
 @contextlib.contextmanager
 def _clean_registry():
     registry = ProcessRegistry()
-    previous = module.process_registry
-    module.process_registry = registry
+    previous, previous_backend = module.process_registry, backend.process_registry
+    module.process_registry = backend.process_registry = registry
     try:
         yield registry
     finally:
@@ -59,7 +63,7 @@ def _clean_registry():
             if proc is not None:
                 with contextlib.suppress(Exception):
                     proc.kill()
-        module.process_registry = previous
+        module.process_registry, backend.process_registry = previous, previous_backend
 
 
 def test_owner_kill_does_not_wake_the_owner():
@@ -230,7 +234,7 @@ def test_receipts_written_by_an_older_build_still_load(tmp_path, monkeypatch):
     import json
     import os
 
-    import tools.process_registry_results as results
+    import terminal_backends.process_registry_results as results
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_SESSION_ID", "owner-1")

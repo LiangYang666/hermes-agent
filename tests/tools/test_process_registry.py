@@ -1303,7 +1303,7 @@ class TestKillProcess:
             term_patch = patch.object(
                 ProcessRegistry, "_terminate_host_pid", side_effect=reader_wins_with_sigterm,
             )
-            saver = patch("tools.process_registry.save_completed_result", side_effect=record_save)
+            saver = patch("terminal_backends.process_registry.save_completed_result", side_effect=record_save)
             with host_guard, term_patch, saver:
                 result = registry.kill_process(s.id)
 

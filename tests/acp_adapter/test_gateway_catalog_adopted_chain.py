@@ -11,7 +11,8 @@ from contextlib import closing
 
 from acp_adapter.catalog import logical_session_id
 from hermes_state import SessionDB
-from hermes_state_local import POLICY_PREFIX
+from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+from persistence_assembly import open_persistence_reader, profile_scope
 
 
 def _adopted_chain(db, cwd):
@@ -32,10 +33,12 @@ def test_every_id_in_an_adopted_chain_resolves_to_the_owner(tmp_path):
     path = tmp_path / "state.db"
     with closing(SessionDB(path)) as db:
         root, mid, tip = _adopted_chain(db, tmp_path)
+    with open_persistence_reader(profile_scope(home=tmp_path).profile_dir) as persistence:
         # The editor's id really is the root of a real compression chain (not a reset fork).
-        assert db.get_compression_lineage(root) == [root, mid, tip]
+        assert list(persistence.lineage.lineage(root)) == [root, mid, tip]
+    # ``logical_session_id`` takes the profile HOME (1.0): the store it opens is the one below it.
     for held in (root, mid, tip):
-        assert logical_session_id(path, held) == tip, held
+        assert logical_session_id(tmp_path, held) == tip, held
 
 
 def test_a_chain_nobody_adopted_resolves_to_its_creation_id(tmp_path):
@@ -47,5 +50,5 @@ def test_a_chain_nobody_adopted_resolves_to_its_creation_id(tmp_path):
         db.end_session("orphan", "compression")
         db.create_session("orphan-tip", source="acp", cwd=str(tmp_path),
                           parent_session_id="orphan", model_config={"_compressed_from": "orphan"})
-    assert logical_session_id(path, "orphan") == "orphan"
-    assert logical_session_id(path, "orphan-tip") == "orphan"
+    assert logical_session_id(tmp_path, "orphan") == "orphan"
+    assert logical_session_id(tmp_path, "orphan-tip") == "orphan"
