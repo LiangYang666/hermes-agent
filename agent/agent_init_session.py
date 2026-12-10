@@ -43,6 +43,21 @@ def stand_in_interface(session_db):
     return session_db._store
 
 
+def handed_interface(session_db):
+    """The storage interface handle a caller handed in AS ``session_db``, else None.
+
+    Callers that predate the split of store and interface pass a ``hermes_state.SessionDB``
+    (:func:`stand_in_interface` lends the handle it holds). Callers that own a store open a
+    ``Persistence`` handle instead and hand THAT in as the session's store — the gateway does — and
+    without this the agent would treat a 1.0 handle as a 0.23 ``SessionDB`` and call names the
+    storage interface no longer has (``flush_token_counts``, ``create_session``: the turn's
+    transcript then never lands). A reader's handle is not one: its writes belong to the file owner.
+    """
+    from persistence_assembly import Persistence
+
+    return session_db if isinstance(session_db, Persistence) and not session_db.read_only else None
+
+
 def agent_interface(agent):
     """The agent's storage interface handle for its own store (:func:`writer_interface`), or None."""
     return writer_interface(getattr(agent, "persistence", None), getattr(agent, "_session_db", None))
