@@ -140,6 +140,32 @@ def _build_plan_update_from_todo_result(result: Any) -> AgentPlanUpdate | None:
     return AgentPlanUpdate(session_update="plan", entries=entries)
 
 
+# ``todo`` was renamed to ``todo_list`` upstream; live turns carry the new name while
+# persisted history still replays under the old one, so both spellings emit plans.
+_TODO_TOOL_NAMES = frozenset({"todo", "todo_list"})
+
+
+def _is_todo_call(tool_name: Any, arguments: Any) -> bool:
+    """True when a step-callback / replay entry names the todo tool.
+
+    Covers three shapes: the current name (``todo_list``), the pre-rename name
+    (``todo``, still in persisted history), and the tool-search bridge — a deferred
+    ``todo_list`` reaches the transcript as ``tool_call`` whose arguments carry the
+    underlying name."""
+    if tool_name in _TODO_TOOL_NAMES:
+        return True
+    if tool_name != "tool_call":
+        return False
+    try:
+        from tools.deferral import resolve_underlying_call
+        underlying, _, err = resolve_underlying_call(
+            arguments if isinstance(arguments, dict) else _json_loads_maybe(arguments) or {}
+        )
+        return not err and underlying in _TODO_TOOL_NAMES
+    except Exception:
+        return False
+
+
 # ------------------------------------------------------------------
 # Assistant message identity
 # ------------------------------------------------------------------
