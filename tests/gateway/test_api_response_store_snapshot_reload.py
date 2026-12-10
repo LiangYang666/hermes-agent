@@ -122,7 +122,7 @@ def test_admit_without_provenance_keeps_legacy_payload(api):
 
 
 def test_check_api_turn_accepts_bool_flags_and_rejects_other_types(api, owner):
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     _, ref, row = _admit(api, 'flag-validation')
     check_api_turn(owner, ref, _flagged(row, history_from_store=True, history_not_transcript=True))
@@ -290,7 +290,7 @@ async def test_run_agent_forwards_provenance_to_canonical_turn(api, monkeypatch)
 
 
 def test_retire_routes_clears_only_that_sessions_carrier_key(owner):
-    from hermes_state_mutation_retirement import retire_routes
+    from persistence.sqlite.conversation._store.retirement import retire_routes
 
     owner.db.create_session(session_id='retire-carrier', source='api_server')
     owner.db.create_session(session_id='keep-carrier', source='api_server')

@@ -11,7 +11,7 @@ import pytest
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_controls import AuthorityConnection
 from hermes_state import SessionDB
-from hermes_state_runtime import begin_runtime_epoch
+from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from tui_gateway.contracts.registry import CANONICAL_METHODS
 
 

@@ -205,6 +205,19 @@ class EditPolicy(_Command):
 
 
 @dataclass(frozen=True, slots=True)
+class ContextBudget(_Command):
+    """``context_budget``: a session's own ``model.context_length`` pin; ``None`` clears it.
+
+    Session-scoped on purpose: the profile's pin is what every other session reads, and a cockpit
+    slot adjusting its budget must not rewrite it (the ACP context-window picker's owner side).
+    """
+
+    tokens: int | None
+    operation: ClassVar[str] = "context_budget"
+    _keys: ClassVar[tuple[str, ...]] = ("tokens",)
+
+
+@dataclass(frozen=True, slots=True)
 class Compress(_Command):
     """``compress``: commit a prepared summary; a rotation moves the conversation's name to the new segment."""
 
@@ -342,7 +355,7 @@ class Sidebar(_Command):
 
 
 #: The closed command union of ``mutate`` and ``prepare_mutation``.
-MutationCommand = ModelPick | Branch | ReasoningPick | Workspace | EditorMcp | EditPolicy | Compress | Delete | Reset | Import | Rewind | Rename | Archive | Sidebar
+MutationCommand = ModelPick | Branch | ReasoningPick | Workspace | EditorMcp | EditPolicy | ContextBudget | Compress | Delete | Reset | Import | Rewind | Rename | Archive | Sidebar
 
 
 def _editor_fingerprint(value: Any) -> str | None:
@@ -381,6 +394,9 @@ def _parse_policy(operation: str, payload: dict[str, Any]) -> MutationCommand | 
         return EditorMcp(fingerprint)
     if operation == "edit_policy" and set(payload) == {"policy"} and isinstance(payload["policy"], str) and payload["policy"] in {"ask", "workspace_session", "session"}:
         return EditPolicy(payload["policy"])
+    if operation == "context_budget" and set(payload) == {"tokens"} and (
+            payload["tokens"] is None or (type(payload["tokens"]) is int and payload["tokens"] > 0)):
+        return ContextBudget(payload["tokens"])
     return None
 
 
@@ -429,6 +445,7 @@ def _parse_metadata(operation: str, payload: dict[str, Any]) -> MutationCommand:
 _PARSERS = {
     "model": _parse_model, "branch": _parse_branch, "compress": _parse_compress,
     "reasoning": _parse_policy, "workspace": _parse_policy, "editor_mcp": _parse_policy, "edit_policy": _parse_policy,
+    "context_budget": _parse_policy,
     "delete": _parse_transcript, "reset": _parse_transcript, "import": _parse_transcript, "rewind": _parse_transcript,
 }
 
