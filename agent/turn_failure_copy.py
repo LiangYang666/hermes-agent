@@ -267,7 +267,7 @@ _EXHAUSTED_FIRST_ATTEMPT_LEADS: dict[str, str] = {
 # Terminal copy for a non-retryable provider rejection, keyed by classifier reason.
 _NONRETRYABLE_COPY: dict[str, str] = {
     FailoverReason.reasoning_configuration.value: (
-        "{label} rejected the configured reasoning level for {model}. Choose an available reasoning effort "
+        "{label_sentence} rejected the configured reasoning level for {model}. Choose an available reasoning effort "
         "in the session/model settings or the relevant auxiliary task's reasoning_effort setting."
     ),
     FailoverReason.model_not_found.value: (
@@ -306,12 +306,12 @@ _NONRETRYABLE_COPY: dict[str, str] = {
         "the proxy/WAF rules, or switch providers with /model."
     ),
     FailoverReason.region_blocked.value: (
-        "{label} doesn't serve requests from the region this one came from, so '{model}' can't "
+        "{label_sentence} doesn't serve requests from the region this one came from, so '{model}' can't "
         "be reached from here; your key is fine. Switch to a provider that serves your region "
         "with /model (or route through one that does)."
     ),
     FailoverReason.guardrail_blocked.value: (
-        "{label}'s prompt-injection guardrail rejected this request before it reached any model, so "
+        "{label_sentence}'s prompt-injection guardrail rejected this request before it reached any model, so "
         "the key is fine — a scanner judged the request payload (tool output is scanned too, not "
         "just what you type), and retrying won't help. On OpenRouter: Workspaces → Guardrails → set "
         "Prompt injection detection to Redact or Flag, or allowlist the phrase under Settings → "
@@ -550,7 +550,7 @@ def oauth_relogin_command(provider: Any) -> str:
 # surface names one remedy, an API-key Qwen provider picked in `hermes model` (#161244).
 QWEN_OAUTH_PROVIDER = "qwen-oauth"
 _QWEN_API_KEY_PROVIDERS = ("alibaba-token-plan", "alibaba-coding-plan", "alibaba")
-_DISCONTINUED_LOGIN_COPY = "{label} rejected your saved sign-in, so the model can't be reached. {remedy}"
+_DISCONTINUED_LOGIN_COPY = "{label_sentence} rejected your saved sign-in, so the model can't be reached. {remedy}"
 
 
 def discontinued_login_remedy(provider: Any, *, command: str = "") -> str:

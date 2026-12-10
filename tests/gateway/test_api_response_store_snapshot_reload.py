@@ -14,6 +14,8 @@ from gateway.session_api_turn import (
     check_api_turn,
     prepare_api_execution,
 )
+from persistence.conversation.messages import NewMessage
+from persistence.conversation.sessions import NewSession
 
 SNAPSHOT = [
     {'role': 'user', 'content': 'first question'},
@@ -36,14 +38,32 @@ def _carrier(sid):
     return 'api.chain_store_carrier.' + sid
 
 
+# The 1.0 store is a handle over named repositories: rows go through ``messages``/``sessions``
+# and the chain-carrier marks through ``state_meta``, never the old ``SessionDB`` verbs.
+def _append(owner, session_id, role, content):
+    owner.persistence.messages.append(session_id, NewMessage(role=role, content=content))
+
+
+def _meta(owner, key):
+    return owner.persistence.state_meta.get(key)
+
+
+def _set_meta(owner, key, value):
+    owner.persistence.state_meta.set(key, value)
+
+
+def _create(owner, session_id, source='api_server'):
+    owner.persistence.sessions.create(NewSession(session_id=session_id, source=source))
+
+
 # --- execution side: snapshot vs transcript -----------------------------------------------
 
 
 def test_store_snapshot_is_dropped_when_transcript_can_replace_it(api, owner):
     """One store turn with a complete transcript uses the transcript, not the stale snapshot."""
     _, ref, row = _admit(api, 'snapshot-drop')
-    owner.db.append_message(ref.session_id, 'user', 'first question')
-    owner.db.append_message(ref.session_id, 'assistant', 'first answer')
+    _append(owner, ref.session_id, 'user', 'first question')
+    _append(owner, ref.session_id, 'assistant', 'first answer')
     assert prepare_api_execution(owner, ref, row['payload'])['history'] == SNAPSHOT  # control
 
     prepared = prepare_api_execution(owner, ref, _flagged(row, history_from_store=True))
@@ -53,8 +73,8 @@ def test_store_snapshot_is_dropped_when_transcript_can_replace_it(api, owner):
 def test_store_snapshot_survives_when_carrier_key_is_already_set(api, owner):
     """Once the session is marked as store-carried, later store turns keep their snapshot."""
     _, ref, row = _admit(api, 'carrier-existing')
-    owner.db.append_message(ref.session_id, 'assistant', 'committed')
-    owner.db.set_meta(_carrier(ref.session_id), '1')
+    _append(owner, ref.session_id, 'assistant', 'committed')
+    _set_meta(owner, _carrier(ref.session_id), '1')
 
     prepared = prepare_api_execution(owner, ref, _flagged(row, history_from_store=True))
     assert prepared['history'] == SNAPSHOT
@@ -63,21 +83,21 @@ def test_store_snapshot_survives_when_carrier_key_is_already_set(api, owner):
 def test_store_snapshot_on_empty_transcript_sets_carrier_and_is_kept(api, owner):
     """A store chain whose prefix rows never landed must keep its snapshot and be marked."""
     _, ref, row = _admit(api, 'carrier-empty')
-    assert owner.db.get_meta(_carrier(ref.session_id)) is None
+    assert _meta(owner, _carrier(ref.session_id)) is None
 
     prepared = prepare_api_execution(owner, ref, _flagged(row, history_from_store=True))
     assert prepared['history'] == SNAPSHOT
-    assert owner.db.get_meta(_carrier(ref.session_id)) == '1'
+    assert _meta(owner, _carrier(ref.session_id)) == '1'
 
 
 def test_unmarked_legacy_payload_keeps_snapshot_without_carrier(api, owner):
     """An admission persisted by an older build has no provenance: today's behaviour stays."""
     _, ref, row = _admit(api, 'legacy-unmarked')
-    owner.db.append_message(ref.session_id, 'assistant', 'committed')
+    _append(owner, ref.session_id, 'assistant', 'committed')
 
     prepared = prepare_api_execution(owner, ref, row['payload'])
     assert prepared['history'] == SNAPSHOT
-    assert owner.db.get_meta(_carrier(ref.session_id)) is None
+    assert _meta(owner, _carrier(ref.session_id)) is None
 
 
 @pytest.mark.parametrize('client_history', [
@@ -87,11 +107,11 @@ def test_unmarked_legacy_payload_keeps_snapshot_without_carrier(api, owner):
 def test_not_transcript_provenance_sets_carrier_and_keeps_history(api, owner, client_history):
     """Client-owned / multi-item prefix rows never reach the transcript; keep and mark them."""
     _, ref, row = _admit(api, 'client-owned-' + str(len(client_history)), client_history)
-    assert owner.db.get_meta(_carrier(ref.session_id)) is None
+    assert _meta(owner, _carrier(ref.session_id)) is None
 
     prepared = prepare_api_execution(owner, ref, _flagged(row, history_not_transcript=True))
     assert prepared['history'] == client_history
-    assert owner.db.get_meta(_carrier(ref.session_id)) == '1'
+    assert _meta(owner, _carrier(ref.session_id)) == '1'
 
 
 def test_not_transcript_alone_drops_none_history_without_carrier(api, owner):
@@ -100,7 +120,7 @@ def test_not_transcript_alone_drops_none_history_without_carrier(api, owner):
 
     prepared = prepare_api_execution(owner, ref, _flagged(row, history_not_transcript=True))
     assert prepared['history'] is None
-    assert owner.db.get_meta(_carrier(ref.session_id)) is None
+    assert _meta(owner, _carrier(ref.session_id)) is None
 
 
 # --- admission side: provenance on the persisted payload -----------------------------------
@@ -290,14 +310,14 @@ async def test_run_agent_forwards_provenance_to_canonical_turn(api, monkeypatch)
 
 
 def test_retire_routes_clears_only_that_sessions_carrier_key(owner):
-    from persistence.sqlite.conversation._store.retirement import retire_routes
+    from tests.fixtures.storage_holder import retire_routes
 
-    owner.db.create_session(session_id='retire-carrier', source='api_server')
-    owner.db.create_session(session_id='keep-carrier', source='api_server')
-    owner.db.set_meta(_carrier('retire-carrier'), '1')
-    owner.db.set_meta(_carrier('keep-carrier'), '1')
+    _create(owner, 'retire-carrier')
+    _create(owner, 'keep-carrier')
+    _set_meta(owner, _carrier('retire-carrier'), '1')
+    _set_meta(owner, _carrier('keep-carrier'), '1')
 
-    owner.db._execute_write(lambda conn: retire_routes(conn, ['retire-carrier']))
+    retire_routes(owner.persistence, ['retire-carrier'])
 
-    assert owner.db.get_meta(_carrier('retire-carrier')) is None
-    assert owner.db.get_meta(_carrier('keep-carrier')) == '1'
+    assert _meta(owner, _carrier('retire-carrier')) is None
+    assert _meta(owner, _carrier('keep-carrier')) == '1'

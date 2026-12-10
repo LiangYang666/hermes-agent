@@ -53,12 +53,11 @@ def has_result_record(store, admission_id: str) -> bool:
     hard-kill residues had none. Used only to pick the transcript copy of a turn already selected
     for settlement; it never decides whether a turn settles.
     """
-    from persistence.sqlite.authority._runtime import RESULT_PREFIX
+    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
 
-    holder = store.holder(reacquire=False) if hasattr(store, 'holder') else store
-    with holder._read_ctx() as conn:
-        return conn.execute('SELECT 1 FROM state_meta WHERE key=?',
-                            (RESULT_PREFIX + admission_id,)).fetchone() is not None
+    # *store* is the profile's persistence handle: the state_meta repository is the door, never a
+    # raw connection (the handle forwards only the interface's own names).
+    return store.state_meta.get(RESULT_PREFIX + admission_id) is not None
 
 
 def settle_notice(store, row) -> str:

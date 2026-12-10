@@ -36,6 +36,7 @@ def admit_surface(params):
     it runs on ``auxiliary.voice_chat``. ``studio_context`` carries Studio's per-turn provenance
     (dispatch / completion) or call state as a model-bound note, never as a persisted user row."""
     surface, context, interrupted, voice_turn, studio_context = (params.get(key) for key in _SUBMIT_FIELDS)
+    client = params.get('client')
     if surface is not None and surface not in SURFACES:
         raise AuthorityRefusal('invalid_params')
     # The spoken transcript only makes sense for a live-voice delegation; anywhere else it is
@@ -170,6 +171,12 @@ def surface_turn_scope(committed):
 def surface_voice_turn():
     """Whether the executing admission is a spoken voice turn (``auxiliary.voice_chat`` route)."""
     return bool((_surface_turn.get() or {}).get('voice_turn'))
+
+
+def surface_turn_client():
+    """A copy of the client label the executing admission was stamped with, or ``None``."""
+    client = (_surface_turn.get() or {}).get('client')
+    return dict(client) if client is not None else None
 
 
 def surface_system_delivery():

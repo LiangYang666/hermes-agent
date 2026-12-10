@@ -1165,7 +1165,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if task:
                 task.cancel()
             return
-        if kind in {"reasoning.delta", "todo.updated", "status.update"}:
+        if kind in {"reasoning.delta", "todo.updated", "status.update", "background.tasks"}:
+            # ``background.tasks`` is the owner's process frame; the side projection merges it with the
+            # subagent rows this adapter keeps itself (#97), so it must reach that branch, not fall through.
             await self._project_side_update(kind, sid, editor_id, payload)
             return
         if isinstance(kind, str) and kind.startswith("subagent."):

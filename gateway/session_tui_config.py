@@ -317,13 +317,13 @@ def _set_project_skills(connection, policy, value):
 
     if policy is None or not getattr(policy, 'cwd', None):
         # "Trust this repo" needs to know WHICH repo: a profile-level call names none.
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     root = find_project_root(Path(policy.cwd))
     if root is None:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
     pick = str(value or '').strip().lower()
     if pick not in {'ask', 'trusted', 'ignore'}:
-        raise RuntimeStoreError('invalid_params')
+        raise AuthorityRefusal('invalid_params')
 
     def _edit(cfg):
         skills_cfg = cfg.get('skills')

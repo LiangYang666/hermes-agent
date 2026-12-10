@@ -13,6 +13,11 @@ RETIRED_PREFIX = 'gateway.retired_session.v1.'
 
 VIEWER_CLOSE_PREFIX = 'gateway.viewer_close.v1:'
 
+# The API Responses chain's carrier mark (``gateway/session_api_turn.py``: a store snapshot the
+# transcript cannot carry). Retiring a session drops its mark with the rest of its per-session
+# state, so a same-id successor never inherits a snapshot that was never its own.
+API_CHAIN_CARRIER_PREFIX = 'api.chain_store_carrier.'
+
 
 def retired_in(conn, session_id):
     return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + session_id,)).fetchone() is not None
@@ -247,6 +252,7 @@ def retire_routes(conn, session_ids, *, expiring=()):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True)
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
+        conn.execute('DELETE FROM state_meta WHERE key=?', (API_CHAIN_CARRIER_PREFIX + sid,))
     if not session_ids:
         return
     conn.execute(

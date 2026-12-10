@@ -12,7 +12,8 @@ from gateway.run_turn_runner import TurnRunner
 
 
 def _holder(published):
-    ctx = NS(source=NS(platform=None), mute_notification_reply=False, user_config={})
+    ctx = NS(source=NS(platform=None), mute_notification_reply=False, user_config={},
+             session_key="s", run_generation=None)
     return NS(_ctx=ctx, _status_live=lambda: True,
               _publish_execution=lambda kind, payload: published.append((kind, payload)))
 
@@ -35,10 +36,15 @@ def test_a_local_viewers_status_frame_carries_the_recall_items():
 
 def test_a_status_without_detail_adds_no_keys():
     """A count-only provider keeps the frame byte-identical to what it emitted before."""
+    from agent.conversation_compression import CompactionProgressText
+
     published = []
     holder = _holder(published)
+    # The kind comes off the producer's MARK, not the wording (a plain string that merely says
+    # "compaction" is a warning, and stays ``lifecycle``).
     with patch("gateway.run_turn_progress.local_viewer_turn", lambda runner: True), \
-         patch("gateway.run._prepare_gateway_status_message", lambda *a: "compaction progress"), \
+         patch("gateway.run._prepare_gateway_status_message",
+               lambda *a: CompactionProgressText("compaction progress")), \
          patch("gateway.bot_peer_notices.automatic_notices_allowed", lambda source: True), \
          patch("gateway.warning_notifications.render_notification",
                lambda present, **kwargs: present()):

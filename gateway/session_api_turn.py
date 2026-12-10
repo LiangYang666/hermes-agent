@@ -16,6 +16,7 @@ from gateway.session_api import bind_api_steps, restore_api_session, run_steps, 
 from gateway.session_authority import admission_row
 from gateway.session_persistence import authority_persistence
 from gateway.session_results import admission_result
+from persistence.conversation.messages import TranscriptRead
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal
 
@@ -507,9 +508,11 @@ def prepare_api_execution(authority, ref, payload):
     # only: session-chat/wake/runs histories already come from the transcript, and marking them
     # would poison a normal session permanently.
     if isinstance(history, list) and data and data.get('history_from_store'):
-        carrier_key = 'api.chain_store_carrier.' + ref.session_id
-        if authority.db.get_meta(carrier_key) or not authority.db.get_messages(ref.session_id, limit=1):
-            authority.db.set_meta(carrier_key, '1')
+        from persistence.sqlite.conversation._store.retirement import API_CHAIN_CARRIER_PREFIX
+        store = authority_persistence(authority)
+        carrier_key = API_CHAIN_CARRIER_PREFIX + ref.session_id
+        if store.state_meta.get(carrier_key) or not store.messages.read_transcript(ref.session_id, TranscriptRead(limit=1)):
+            store.state_meta.set(carrier_key, '1')
             logging.getLogger(__name__).info(
                 'api history: keep store snapshot (carrier) session=%s', ref.session_id)
         else:
@@ -517,7 +520,8 @@ def prepare_api_execution(authority, ref, payload):
             logging.getLogger(__name__).info(
                 'api history: drop store snapshot, read transcript session=%s', ref.session_id)
     if data and history is not None and data.get('history_not_transcript'):
-        authority.db.set_meta('api.chain_store_carrier.' + ref.session_id, '1')
+        from persistence.sqlite.conversation._store.retirement import API_CHAIN_CARRIER_PREFIX
+        authority_persistence(authority).state_meta.set(API_CHAIN_CARRIER_PREFIX + ref.session_id, '1')
     return {'adapter': adapter, 'settings': settings, 'history': history,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,

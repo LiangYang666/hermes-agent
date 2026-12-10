@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 
 
-def _runner(store):
-    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+def _runner(store, persistence):
+    runner = SimpleNamespace(session_store=store, _session_db=persistence, adapters={}, _draining=False,
                              _evict_cached_agent=lambda route: None, _cached_agent_for=lambda route: None,
                              _set_session_reasoning_override=lambda route, value: None,
                              _handle_message=None, _resolve_session_agent_runtime=lambda **k: ('frozen', {}))
@@ -23,11 +23,11 @@ def _runner(store):
     return runner
 
 
-def _mutation(db, sid, request_id, payload, operation='context_budget'):
-    snap = db.get_session(sid)
+def _mutation(persistence, sid, request_id, payload, operation='context_budget'):
+    snap = persistence.sessions.get(sid)
     return {'id': request_id, 'method': 'session.mutate', 'params': {
         'session_id': sid, 'request_id': request_id, 'operation': operation, 'payload': payload,
-        'expected_revision': snap['runtime_revision'], 'expected_generation': snap['runtime_generation']}}
+        'expected_revision': snap.runtime_revision, 'expected_generation': snap.runtime_generation}}
 
 
 async def _info(connection, sid):
@@ -36,6 +36,7 @@ async def _info(connection, sid):
     return reply['result']
 
 
+@pytest.mark.usefixtures('authority_cwd_in_tmp')
 @pytest.mark.asyncio
 async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(tmp_path, monkeypatch):
     from gateway import run
@@ -45,10 +46,15 @@ async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(
     from gateway.session_controls import AuthorityConnection
     from gateway.session_contract import SessionRef
     from gateway.session_policy import policy_for_source, session_context_pin
+    from persistence_assembly import open_persistence, profile_scope
     monkeypatch.setattr(run, '_load_gateway_config', lambda *a: {})
+    # 1.0: the store owns no db of its own — the profile's persistence handle is what the authority
+    # reads and writes, and the routing store is pinned to it (tests/gateway/conftest.py:owner).
+    persistence = open_persistence(profile_scope(home=tmp_path))
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
-    db = store._db
-    owner = await initialize_session_authority(_runner(store), profile_id='owned', instance_id='first')
+    store._db, store._persistence_beside = persistence, lambda pinned: pinned
+    owner = await initialize_session_authority(_runner(store, persistence), profile_id='owned',
+                                              instance_id='first', persistence=persistence)
     editor = AuthorityConnection(owner, object(), {'user_id': 'human'})
     other = AuthorityConnection(owner, object(), {'user_id': 'human'})
     try:
@@ -59,7 +65,7 @@ async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(
         # A session that never picks one runs at the model's own window.
         assert (await _info(editor, sid)).get('context_length') is None
 
-        applied = await editor.dispatch(_mutation(db, sid, 'm1', {'tokens': 262_144}))
+        applied = await editor.dispatch(_mutation(persistence, sid, 'm1', {'tokens': 262_144}))
         assert applied['result']['context_length'] == 262_144, applied
         # What a second attached surface reads, and what the next turn's agent constructs with.
         assert (await _info(other, sid))['context_length'] == 262_144
@@ -72,13 +78,13 @@ async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(
 
         # Refusals: a bad number never becomes a pin the next turn would choke on.
         for value in [0, -1024, '256K', True, 12.5, None if False else []]:
-            bad = await editor.dispatch(_mutation(db, sid, 'm2', {'tokens': value}))
+            bad = await editor.dispatch(_mutation(persistence, sid, 'm2', {'tokens': value}))
             assert bad['error']['data']['reason'] == 'invalid_params', (value, bad)
-        bad_key = await editor.dispatch(_mutation(db, sid, 'm3', {'tokens': 1024, 'extra': 1}))
+        bad_key = await editor.dispatch(_mutation(persistence, sid, 'm3', {'tokens': 1024, 'extra': 1}))
         assert bad_key['error']['data']['reason'] == 'invalid_params', bad_key
 
         # ``auto`` hands the window back to the model: the pin is gone, not zero.
-        cleared = await editor.dispatch(_mutation(db, sid, 'm4', {'tokens': None}))
+        cleared = await editor.dispatch(_mutation(persistence, sid, 'm4', {'tokens': None}))
         assert cleared['result'].get('context_length') is None, cleared
         assert 'context_length' not in (await _info(editor, sid))
     finally:
@@ -86,11 +92,12 @@ async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(
         await other.close()
 
     # An owner restart restores the budget from the stored receipt, and a turn under it reads the pin.
-    cold = await initialize_session_authority(_runner(store), profile_id='owned', instance_id='restarted')
+    cold = await initialize_session_authority(_runner(store, persistence), profile_id='owned',
+                                               instance_id='restarted', persistence=persistence)
     viewer = AuthorityConnection(cold, object(), {'user_id': 'human'})
     try:
         await viewer.dispatch({'id': 2, 'method': 'session.resume', 'params': {'session_id': sid}})
-        again = await viewer.dispatch(_mutation(db, sid, 'm5', {'tokens': 131_072}))
+        again = await viewer.dispatch(_mutation(persistence, sid, 'm5', {'tokens': 131_072}))
         assert again['result']['context_length'] == 131_072, again
         policy = policy_for_source(cold.runner, cold.sessions[sid].source)
         assert policy.config()['model']['context_length'] == 131_072
@@ -103,6 +110,7 @@ async def test_a_context_budget_is_a_durable_session_setting_every_viewer_reads(
     finally:
         await viewer.close()
         store.close_all_db_handles()
+        persistence.close()
 
 
 def test_a_following_session_keeps_its_own_budget_over_the_profiles_window(tmp_path, monkeypatch):
