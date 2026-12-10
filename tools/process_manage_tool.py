@@ -72,14 +72,17 @@ def _list_processes(task_id) -> dict:
 
 # action -> (handler(session_id, args) -> dict, redact output?). Output-bearing
 # actions are redacted; stdin actions return only status.
+# action -> (handler(session_id, args, caller_task_id) -> dict, redact output?). The caller is the
+# task id of the agent that issued the action: `kill` needs it to tell "I decided this" from "somebody
+# else did" (issue #49), and the other actions ignore it.
 _SESSION_ACTIONS = {
-    "poll": (lambda sid, a: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
-    "log": (lambda sid, a: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
-    "wait": (lambda sid, a: process_registry.wait(sid, timeout=a.get("timeout")), True),
-    "kill": (lambda sid, a: process_registry.kill_process(sid), True),
-    "write": (lambda sid, a: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
-    "submit": (lambda sid, a: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),
-    "close": (lambda sid, a: process_registry.close_stdin(sid), False),
+    "poll": (lambda sid, a, caller: process_registry.poll(sid, acknowledge=a.get("acknowledge") is True), True),
+    "log": (lambda sid, a, caller: process_registry.read_log(sid, offset=a.get("offset"), limit=a.get("limit", 200)), True),
+    "wait": (lambda sid, a, caller: process_registry.wait(sid, timeout=a.get("timeout")), True),
+    "kill": (lambda sid, a, caller: process_registry.kill_process(sid, caller_task_id=caller), True),
+    "write": (lambda sid, a, caller: process_registry.write_stdin(sid, str(a.get("data", ""))), False),
+    "submit": (lambda sid, a, caller: process_registry.submit_stdin(sid, str(a.get("data", ""))), False),
+    "close": (lambda sid, a, caller: process_registry.close_stdin(sid), False),
 }
 
 
@@ -103,7 +106,10 @@ def _handle_process(args, **kw):
             return json.dumps(_not_found(session_id), ensure_ascii=False)
         handler, redact = _SESSION_ACTIONS[action]
         from tools.process_registry_wait_policy import apply_wait_poll_policy
-        result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
+        # The handler also learns which job asked: a kill the agent issued for its own job must not
+        # wake it (#49), while upstream wraps the result in the wait/poll policy afterwards.
+        result = apply_wait_poll_policy(action, session_id,
+                                        handler(session_id, args, str(kw.get("task_id") or "")))
         return json.dumps(_redact_process_result(result) if redact else result, ensure_ascii=False)
     return tool_error(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
 

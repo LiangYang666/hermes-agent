@@ -33,9 +33,9 @@ def submit_surface_fields(params):
 def admit_surface(params):
     """Wire ``surface`` / ``voice_context`` / ``interrupted`` / ``voice_turn`` / ``voice_aside`` /
     ``studio_context`` -> committed ``surface_v1`` (``{}`` when absent). ``voice_turn`` marks a
-    spoken voice-mode turn: it runs on ``auxiliary.voice_chat``. ``studio_context`` carries Studio's
-    per-turn provenance (dispatch / completion) or call state as a model-bound note, never as a
-    persisted user row."""
+    spoken voice-mode turn: it runs on ``auxiliary.voice_chat``. ``voice_aside`` carries the
+    mid-turn aside contract. ``studio_context`` carries Studio's per-turn provenance (dispatch /
+    completion) or call state as a model-bound note, never as a persisted user row."""
     surface, context, interrupted, voice_turn, voice_aside, studio_context = (
         params.get(key) for key in _SUBMIT_FIELDS)
     client = params.get('client')
@@ -181,6 +181,12 @@ def surface_turn_scope(committed):
 def surface_voice_turn():
     """Whether the executing admission is a spoken voice turn (``auxiliary.voice_chat`` route)."""
     return bool((_surface_turn.get() or {}).get('voice_turn'))
+
+
+def surface_turn_client():
+    """A copy of the client label the executing admission was stamped with, or ``None``."""
+    client = (_surface_turn.get() or {}).get('client')
+    return dict(client) if client is not None else None
 
 
 def surface_system_delivery():

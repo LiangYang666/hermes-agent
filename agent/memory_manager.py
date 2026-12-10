@@ -456,7 +456,7 @@ class MemoryManager:
         Call right after :meth:`prefetch_all` so the user SEES memory was used even if the model is silent."""
         return self.recall_payload()[0]
 
-    def recall_payload(self) -> Tuple[str, List[Dict[str, Any]], bool]:
+    def recall_payload(self) -> tuple[str, list[dict[str, Any]], bool]:
         """The indicator line PLUS the items behind it: ``(line, items, truncated)``.
 
         The line alone says "recalled 3 memories" — true, unfalsifiable, and useless when the recall

@@ -99,8 +99,12 @@ def test_merge_seam_treats_a_folded_off_as_disabled():
     """The issue's own repro: called directly, with a projection made from ``None``."""
     for route in (DASHSCOPE, DEEPSEEK):
         provider, model, base = route
-        projection = aux._project_provider_profile(provider, provider, model, base, None)
-        merged = aux._merge_aux_extra_body({"reasoning": {"enabled": False}}, projection, None, provider)
+        projection = aux._project_provider_profile(provider, provider, model, base, None,
+                                                   frozenset())
+        # ``caller_disabled`` is what ``_build_call_kwargs`` derives from the hoisted task config
+        # (an explicit off, in either form); the merge widens it to the route's own ON markers.
+        merged = aux._merge_aux_extra_body({"reasoning": {"enabled": False}}, projection, None, provider,
+                                          caller_disabled=True)
         assert _on_markers(merged) == [], f"{provider} still ships ON: {merged}"
 
 

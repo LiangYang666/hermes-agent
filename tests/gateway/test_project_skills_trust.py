@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import session_tui_config
+from persistence.core.errors import AuthorityRefusal
 
 
 def _repo(tmp_path):
@@ -64,13 +65,13 @@ def test_a_profile_level_call_has_no_repo_to_answer_for(wired):
     """Without a session there is no cwd, so there is no honest answer: refuse, never the gateway's
     own cwd (that would trust whatever directory the daemon happens to run in)."""
     _repo, cfg, _cleared, _policy = wired
-    with pytest.raises(session_tui_config.RuntimeStoreError):
+    with pytest.raises(AuthorityRefusal):
         session_tui_config._set_project_skills(None, None, "trusted")
     assert cfg == {}
 
 
 def test_an_unknown_value_is_refused(wired):
     _repo, cfg, _cleared, policy = wired
-    with pytest.raises(session_tui_config.RuntimeStoreError):
+    with pytest.raises(AuthorityRefusal):
         session_tui_config._set_project_skills(None, policy, "sure")
     assert cfg == {}

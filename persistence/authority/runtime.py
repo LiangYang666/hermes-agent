@@ -216,6 +216,14 @@ class ContextBudget(_Command):
     operation: ClassVar[str] = "context_budget"
     _keys: ClassVar[tuple[str, ...]] = ("tokens",)
 
+    def payload(self) -> dict[str, Any]:
+        """Always carry ``tokens``, an explicit ``None`` included.
+
+        The base ``payload()`` drops a None ("absent key"), but for this command a null IS the clear
+        instruction: dropping it sends ``{}``, which the store's own re-parse refuses as
+        ``invalid_params`` and the picker's ``auto`` could never be committed."""
+        return {"tokens": self.tokens}
+
 
 @dataclass(frozen=True, slots=True)
 class Compress(_Command):
