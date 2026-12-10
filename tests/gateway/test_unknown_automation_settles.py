@@ -8,6 +8,7 @@ Real ``SessionStore`` SQLite, two real owner epochs; no store monkeypatching.
 """
 import logging
 import queue
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
 from gateway.session_authority import LiveSession, admission_row, initialize_session_authority
+from gateway.session_unattended_unknown import is_cli_panel_send
 from gateway.session_contract import SessionRef, Submission
 from gateway.session_controls import AuthorityConnection
 from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
@@ -378,3 +380,46 @@ async def test_a_lost_turn_nobody_resolved_pauses_the_queue_however_many_message
         assert statuses[head.admission_id][0] == 'unknown' and statuses[follower.admission_id][0] == 'queued'
     finally:
         store.close_all_db_handles()
+
+
+async def _cli_send_head(authority, _actor, _ref):
+    """A fire-and-forget CLI `session send`: plain uid: principal + bare uuid4().hex request_id."""
+    row, _created = authority.persistence.admissions.admit(
+        epoch=authority.epoch, principal_id='uid:cli-caller', session_id='s',
+        request_id=uuid.uuid4().hex, payload={'text': 'HEAD'})
+    return row.admission_id
+
+
+@pytest.mark.asyncio
+async def test_cli_send_lost_turn_auto_settles_and_fifo_moves_on(tmp_path, monkeypatch):
+    """#123: an observerless CLI send lost across an owner restart settles at boot and the FIFO moves."""
+    executed = []
+    store, authority, head_id, follower_id = await _lost_head_then_restart(
+        tmp_path, monkeypatch, executed, _cli_send_head)
+    try:
+        assert _statuses(authority.persistence)[head_id] == ('terminal', 'interrupted')
+        authority._schedule(SessionRef('p', 's'))
+        live = authority.sessions['s']
+        await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain finished')
+        assert executed == ['FOLLOWER']
+        assert _statuses(authority.persistence)[follower_id] == ('terminal', 'completed')
+        notices = [m['content'] for m in transcript_rows(authority.persistence, 's')
+                   if m.get('display_kind') == 'failed_turn']
+        assert notices and 'automatically' in notices[0].lower(), notices
+    finally:
+        store.close_all_db_handles()
+
+
+def test_cli_send_gate_only_matches_observerless_shape():
+    """The #123 gate is deliberately narrow: panel/TUI/API/human shapes keep their pause contract."""
+    bare = uuid.uuid4().hex
+    assert is_cli_panel_send({'principal_id': 'uid:caller', 'request_id': bare, 'status': 'unknown', 'payload': {}})
+    for row in (
+        {'principal_id': 'uid:caller', 'request_id': str(uuid.uuid4()), 'status': 'unknown', 'payload': {}},
+        {'principal_id': 'uid:caller', 'request_id': 'started', 'status': 'unknown', 'payload': {}},
+        {'principal_id': 'uid:caller', 'request_id': 'pressure-7', 'status': 'unknown', 'payload': {}},
+        {'principal_id': 'uid:caller', 'request_id': 'kanban:card-1', 'status': 'unknown', 'payload': {}},
+        {'principal_id': 'api', 'request_id': bare, 'status': 'unknown', 'payload': {}},
+        {'principal_id': 'human', 'request_id': bare, 'status': 'unknown', 'payload': {}},
+    ):
+        assert not is_cli_panel_send(row), row

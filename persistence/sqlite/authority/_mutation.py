@@ -120,7 +120,9 @@ def apply_action(holder, conn, session_id, operation, payload, *, prepared=None,
     if operation == 'compress':
         from ._mutation_publish import compress_in_transaction
         return compress_in_transaction(holder, conn, session_id, payload, prepared)
-    if operation in {'model', 'reasoning', 'workspace', 'editor_mcp', 'edit_policy'}:
+    if operation in {'model', 'reasoning', 'workspace', 'editor_mcp', 'edit_policy', 'context_budget'}:
+        # ``context_budget`` is a policy pick too (a session's own ``model.context_length`` pin): without
+        # it here the payload's ``tokens`` falls through to the lineage-column path (#ACP-7 regression).
         from ._runtime_picks import POLICY_HANDLERS
         return POLICY_HANDLERS[operation](holder, conn, session_id, payload, prepared)
     if operation == 'branch':

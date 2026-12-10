@@ -78,7 +78,6 @@ async def test_studio_delivery_surfaces_keep_the_transcript_clean(tmp_path, monk
     as a system delivery so title / memory can skip it."""
     from gateway.session_controls import AuthorityConnection
     from gateway.session_surface import surface_turn_note, surface_system_delivery
-    from persistence.sqlite.authority._admission_store import list_session_admissions
 
     seen = []
 
@@ -113,9 +112,10 @@ async def test_studio_delivery_surfaces_keep_the_transcript_clean(tmp_path, monk
     finally:
         await connection.close()
 
-    rows = {row['request_id']: row for row in list_session_admissions(authority.db, session_id='s', pending_only=False)}
-    assert rows['dispatch']['payload']['surface_v1']['surface'] == 'studio-dispatch'
-    assert rows['completion']['payload']['surface_v1']['surface'] == 'studio-completion'
+    rows = {row.request_id: row for row in
+            authority.persistence.admissions.list(session_id='s', pending_only=False)}
+    assert rows['dispatch'].payload['surface_v1']['surface'] == 'studio-dispatch'
+    assert rows['completion'].payload['surface_v1']['surface'] == 'studio-completion'
     assert 'smuggled' not in rows
 
     (dispatch_text, dispatch_note, dispatch_system), (completion_text, completion_note, completion_system) = seen

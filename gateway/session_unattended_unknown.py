@@ -49,10 +49,16 @@ def is_chat_message(row) -> bool:
     payload = row.get('payload') or {}
     return 'native_text_v1' in payload and not str(row.get('request_id') or '').startswith('hosted:')
 
-
 def has_result_record(store, admission_id: str) -> bool:
-    """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key)."""
-    from hermes_state_terminal import RESULT_PREFIX
+    """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key).
+
+    The durable, deterministic signal for "did the turn actually run": in the two independent
+    samples in #123 it separated cleanly — 458 of 473 gracefully interrupted turns had it, both
+    hard-kill residues had none. Used only to pick the transcript copy of a turn already selected
+    for settlement; it never decides whether a turn settles. *store* is the profile's persistence
+    handle: the state_meta repository is the door, never a raw connection.
+    """
+    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
     return store.state_meta.get(RESULT_PREFIX + admission_id) is not None
 
 
