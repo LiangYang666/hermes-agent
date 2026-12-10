@@ -697,7 +697,7 @@ class SessionManager:
                              "named custom provider", exc_info=True)
         try:
             runtime = resolve_runtime_provider(
-                requested=requested_provider or config_provider, target_model=resolved_model or None)
+                requested=requested, target_model=resolved_model or None)
             # The resolved key belongs to the resolved endpoint: a recorded base_url on another
             # origin (a row stamped by an earlier fallback build, #142714) would send it there.
             if base_url and runtime.get("base_url") and not _same_origin(base_url, runtime["base_url"]):

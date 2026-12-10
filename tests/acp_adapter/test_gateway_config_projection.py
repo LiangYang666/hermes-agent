@@ -21,7 +21,12 @@ async def test_another_surfaces_mode_and_effort_change_resend_the_config_options
     shown = [{option.category: option.current_value for option in call.kwargs['update'].config_options}
              for call in agent._conn.session_update.await_args_list
              if call.kwargs['update'].session_update == 'config_option_update']
-    assert shown == [{'mode': 'session', 'thought_level': 'medium'}, {'mode': 'session', 'thought_level': 'high'}]
+    # This fork adds two options upstream never sends: the session's own context-budget pin
+    # (category "other" — ACP has no "context" category, so 0.23's spelling had to go) and, on a
+    # gateway that reports one, the service tier. Restored after the 1.0 rebase took upstream's
+    # copy of this file, which is why the assertion has to name them.
+    assert shown == [{'mode': 'session', 'thought_level': 'medium', 'other': 'auto'},
+                     {'mode': 'session', 'thought_level': 'high', 'other': 'auto'}]
 
 
 @pytest.mark.asyncio
