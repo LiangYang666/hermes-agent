@@ -2,31 +2,26 @@
 
 A turn lost across an owner restart is fenced ``unknown`` and pauses its session's FIFO, because
 historically only the person who sent it knew whether to resend it. That made a fire-and-forget
-caller — a CLI `session send`, a cross-session dispatch, a script — wait forever: an unknown head
-blocks `require_idle`, and there was no timeout at all. The operator decided that sending a message
-IS the intent to discard the lost turn and resend, so a turn dispatched with no living observer
-settles automatically, with no dialog and no stall.
+caller — a CLI ``session send``, a cross-session dispatch, a script — wait forever: an unknown head
+blocks ``require_idle``, and there was no timeout at all. The operator decided that sending a
+message IS the intent to discard the lost turn and resend, so a turn dispatched with no living
+observer settles automatically, with no dialog and no stall.
 
 Who submits a turn does NOT decide whether it can be settled — CLI delivery and a person typing in
-the editor share the same ``uid:<uid>`` principal. What matters is whether an observer is still live
-to resolve or Discard it. A viewer turn, a local-worker replay, an API/webhook/Bot waiter or a
-Kanban dispatcher retry keeps its ``unknown``/pause contract: its waiter is released by ``_pause``
-with ``unknown_execution``, never falsely settled here. Only the observerless, fire-and-forget
-shape (a classic CLI ``session send``: ``uid:`` + bare uuid request_id, no viewer) joins
-automation/cron/webhook in settling automatically. A panel/TUI turn keeps a live Discard viewer
-and stays paused.
+the editor share the same ``uid:<uid>`` principal. What matters is whether anything still waits on
+the turn. One shape keeps pausing: a Kanban card attempt without the dispatcher's marker (its retry
+re-submits the exact payload).
 
-Both settled shapes use the same fenced resolution a person's Discard uses
-(``resolve_unknown_session_input``): terminal ``interrupted``, never requeued or replayed, with a
-Hermes transcript notice committed in the same transaction. A captured result this owner holds is
-committed, never discarded. No second recovery store.
+Such a row settles through the same fenced resolution a person's Discard uses
+(``admissions.resolve_unknown``): terminal ``interrupted``, never requeued or replayed, with a
+Hermes transcript notice committed in the same transaction. No second recovery store.
 """
 from __future__ import annotations
 
 import logging
 import re
 
-from hermes_state_keys import CRON_PRINCIPAL_ID
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +30,8 @@ def is_unattended(row) -> bool:
     """True for an admission no person submitted (cron / automation / webhook / Kanban).
 
     Kept as the pure principal/payload predicate: it still distinguishes the *copy* of an
-    interrupted turn in ``session_settlement_recovery.owner_stop_notice``. It is one of the two
-    settlement gates now (see ``settle_candidates``) — the other is the fire-and-forget CLI send.
+    interrupted turn. It is one of the two settlement gates now (see ``settle_candidates``) — the
+    other is the fire-and-forget CLI send.
     """
     principal = row.get('principal_id') or ''
     if principal == CRON_PRINCIPAL_ID or principal.startswith('automation:'):
@@ -50,7 +45,7 @@ def is_unattended(row) -> bool:
             or 'automation' in native or 'webhook_delivery' in native)
 
 
-def has_result_record(db, admission_id: str) -> bool:
+def has_result_record(store, admission_id: str) -> bool:
     """Whether this admission recorded a turn result (state_meta RESULT_PREFIX key).
 
     The durable, deterministic signal for "did the turn actually run": in the two independent
@@ -58,13 +53,15 @@ def has_result_record(db, admission_id: str) -> bool:
     hard-kill residues had none. Used only to pick the transcript copy of a turn already selected
     for settlement; it never decides whether a turn settles.
     """
-    from hermes_state_terminal import RESULT_PREFIX
-    with db._read_ctx() as conn:
+    from persistence.sqlite.authority._runtime import RESULT_PREFIX
+
+    holder = store.holder(reacquire=False) if hasattr(store, 'holder') else store
+    with holder._read_ctx() as conn:
         return conn.execute('SELECT 1 FROM state_meta WHERE key=?',
                             (RESULT_PREFIX + admission_id,)).fetchone() is not None
 
 
-def settle_notice(db, row) -> str:
+def settle_notice(store, row) -> str:
     """The transcript copy for an automatically settled lost turn, by tier.
 
     Automation deliveries keep the neutral automation wording (nobody can resend). A person's turn
@@ -76,7 +73,7 @@ def settle_notice(db, row) -> str:
     )
     if is_unattended(row):
         return AUTOMATION_INTERRUPTED_NOTICE
-    return PARTIAL_FAILED_TURN_NOTICE if has_result_record(db, row['admission_id']) \
+    return PARTIAL_FAILED_TURN_NOTICE if has_result_record(store, row['admission_id']) \
         else AUTO_SETTLED_LOST_TURN_NOTICE
 
 
@@ -91,7 +88,7 @@ def has_external_retry(row) -> bool:
 
 
 def is_cli_panel_send(row) -> bool:
-    """A fire-and-forget CLI `session send` with nobody left to answer it: a plain ``uid:``
+    """A fire-and-forget CLI ``session send`` with nobody left to answer it: a plain ``uid:``
     principal AND a bare ``uuid4().hex`` request_id — the shape the classic Python CLI mints
     (``submission_id=uuid.uuid4().hex`` in ``hermes_cli/gateway_agent.py``; via
     ``session_controls.py`` ``request_id = submission_id or input_id`` and the control-socket
@@ -137,33 +134,28 @@ def settle_candidates(rows):
             and (is_unattended(row) or is_cli_panel_send(row))]
 
 
-def settle_recovered_unattended(db, epoch) -> int:
+def settle_recovered_unattended(store, epoch) -> int:
     """Boot recovery, right after ``recover_session_inputs`` fenced lost turns ``unknown`` and before
-    any FIFO is scheduled: settle the observerless ones per ``settle_candidates`` — automation and
-    fire-and-forget CLI sends, not the panel/person turns whose viewer is still live (#123).
-    Synchronous; runs off the owner loop."""
+    any FIFO is scheduled: settle every lost turn, not just automation ones (#123). Synchronous;
+    runs off the owner loop. *store* is the profile's persistence handle."""
+    from gateway.session_authority import admission_row
     from gateway.session_ingress_media import release_admission_media
-    from gateway.session_results import close_discarded_turn
-    from hermes_state_runtime import RuntimeStoreError, _row, resolve_unknown_session_input
-    with db._read_ctx() as conn:
-        rows = [_row(r) for r in conn.execute(
-            "SELECT * FROM session_admissions WHERE status='unknown' ORDER BY seq").fetchall()]
+    from persistence.core.errors import AuthorityRefusal
+
     settled = 0
+    rows = [admission_row(record) for record in store.admissions.list_unknown()]
     for row in settle_candidates(rows):
-        assert row is not None  # _row() raises on a missing admission; it never returns None here
-        admission_id = row['admission_id'] or ''
-        notice = settle_notice(db, row)
         try:
-            resolve_unknown_session_input(
-                db, epoch=epoch, admission_id=admission_id, generation=row['generation'],
-                _terminal_write=lambda conn, lost, notice=notice: close_discarded_turn(db, conn, lost, notice))
-        except RuntimeStoreError as exc:
-            logger.warning('Lost admission %s left unknown: %s', admission_id, exc.reason)
+            store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
+                                             generation=row['generation'],
+                                             notice=settle_notice(store, row))
+        except AuthorityRefusal as exc:
+            logger.warning('Lost admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
-        release_admission_media(db, admission_id)
+        release_admission_media(store, row['admission_id'])
         settled += 1
         logger.info('Lost admission %s on session %s settled interrupted (not replayed)',
-                    admission_id, row['target_session_id'])
+                    row['admission_id'], row['target_session_id'])
     return settled
 
 
@@ -175,15 +167,18 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     captured result this owner holds is committed by ``resolve_unknown_as_owner``, never discarded."""
     import asyncio
 
-    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
-    rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=ref.session_id)
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    from persistence.core.errors import AuthorityRefusal
+
+    store = authority_persistence(authority)
+    records = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
     settled = False
-    for row in settle_candidates(rows):
-        notice = settle_notice(authority.db, row)
+    for row in settle_candidates([admission_row(record) for record in records]):
         try:
             await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'],
-                                                     notice=notice)
-        except RuntimeStoreError as exc:
+                                                     notice=settle_notice(store, row))
+        except AuthorityRefusal as exc:
             logger.warning('Lost admission %s left unknown: %s', row['admission_id'], exc.reason)
             continue
         settled = True

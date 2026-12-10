@@ -21,8 +21,8 @@ from gateway.session_authority import LiveSession, initialize_session_authority
 from gateway.session_contract import SessionRef, Submission
 from gateway.session_controls import AuthorityConnection
 from gateway.session_unattended_unknown import is_cli_panel_send, settle_candidates
-from hermes_state_keys import CRON_PRINCIPAL_ID
-from hermes_state_runtime import admit_session_input, claim_session_input, list_session_admissions
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input, list_session_admissions
 from tests.waiting import async_wait_until
 
 
@@ -87,7 +87,7 @@ def _runner(tmp_path, monkeypatch, executed):
         execution_result.get()['result'] = {'final_response': 'ACK_' + event.text, 'completed': True, 'messages': []}
         return 'ACK_' + event.text
 
-    runner = SimpleNamespace(_session_db=store._db, session_store=store, _draining=False,
+    runner = SimpleNamespace(_session_db=store.persistence, session_store=store, _draining=False,
                              _handle_message=answer, _adapter_for_source=lambda source: None)
     return store, runner
 
@@ -96,7 +96,7 @@ async def _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head):
     """Owner 1 admits a head (via ``admit_head``) and a person's follower, claims the head, dies.
     Owner 2 starts on the same store. Returns (store, owner2, head_id, follower_id)."""
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
     db.create_session('s', source='telegram')
     first = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
@@ -202,7 +202,7 @@ async def test_automation_fenced_unknown_in_this_owner_settles_on_the_drain(tmp_
     commits that verdict without a restart) settles on the next claim instead of pausing."""
     executed = []
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
     db.create_session('s', source='telegram')
     authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
@@ -261,7 +261,7 @@ async def test_captured_completed_automation_result_gets_no_restart_notice(tmp_p
     from gateway.session_settlement_recovery import recover_failed_settlement
     from gateway.session_unattended_unknown import settle_unattended_unknown
     store, runner = _runner(tmp_path, monkeypatch, [])
-    db = store._db
+    db = store.persistence
     db.create_session('s', source='telegram')
     authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
     authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='gw10'), 's')
@@ -291,7 +291,7 @@ async def test_lost_automation_worker_settles_on_its_own_exit_and_runs_the_queue
     from gateway.session_managed_worker import ManagedExecutionUnknown
     from gateway.session_settlement_recovery import recover_failed_settlement
     store, runner = _runner(tmp_path, monkeypatch, [])
-    db = store._db
+    db = store.persistence
     db.create_session('s', source='telegram')
     authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
     authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='gw10'), 's')
@@ -331,7 +331,7 @@ async def test_cli_panel_uid_principal_lost_turn_auto_settles(tmp_path, monkeypa
     """
     executed = []
     store, runner = _runner(tmp_path, monkeypatch, executed)
-    db = store._db
+    db = store.persistence
     source = SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
     db.create_session('s', source='telegram')
 
