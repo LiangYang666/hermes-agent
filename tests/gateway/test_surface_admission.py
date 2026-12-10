@@ -78,7 +78,7 @@ async def test_studio_delivery_surfaces_keep_the_transcript_clean(tmp_path, monk
     as a system delivery so title / memory can skip it."""
     from gateway.session_controls import AuthorityConnection
     from gateway.session_surface import surface_turn_note, surface_system_delivery
-    from hermes_state_runtime import list_session_admissions
+    from persistence.sqlite.authority._admission_store import list_session_admissions
 
     seen = []
 

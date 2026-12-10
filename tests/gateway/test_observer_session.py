@@ -24,7 +24,7 @@ def test_a_bystander_session_is_marked_in_its_frozen_policy():
 
 
 def test_junk_is_refused_rather_than_read_as_truthy():
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
     for bad in ('true', 1, 'yes'):
         with pytest.raises(RuntimeStoreError, match='invalid_params'):
             _policy(observer=bad)

@@ -11,7 +11,7 @@ import pytest
 from gateway.session_local_editor import validate_editor
 from gateway.session_policy import build_policy
 from gateway.session_policy_refresh import refreshed_policy
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def _policy(tmp_path, **editor):
