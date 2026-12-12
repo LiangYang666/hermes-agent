@@ -35,6 +35,10 @@ def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = Non
     ``items`` rides the same frame (memory recall: ``[{"text", "tags"?, "type"?}]``) so a host can
     expand "recalled 8 memories" into the sentences that were recalled. A provider that reports only
     a count emits exactly what it emitted before — no empty keys on the wire.
+
+    ``statusKind`` is the producer's structured kind (see :data:`STATUS_KINDS`); it is written
+    verbatim so a host can branch on ``memory`` / ``compacting`` / ``compacted`` instead of
+    pattern-matching English text. It defaults to ``lifecycle``, keeping old callers unchanged.
     """
     import acp as _acp
     line = str(text or "").strip()
@@ -143,6 +147,13 @@ def _build_plan_update_from_todo_result(result: Any) -> AgentPlanUpdate | None:
 # ``todo`` was renamed to ``todo_list`` upstream; live turns carry the new name while
 # persisted history still replays under the old one, so both spellings emit plans.
 _TODO_TOOL_NAMES = frozenset({"todo", "todo_list"})
+
+# Structured ``_meta.hermes.statusKind`` values a host can branch on without regex-guessing the
+# sentence (issue #134). ``lifecycle`` stays the default so old callers keep their wire shape;
+# ``memory`` / ``compacting`` / ``compacted`` are emitted by the producer alongside the text.
+# This is a producer vocabulary, NOT a validation whitelist: ``make_status_update`` passes any
+# kind through verbatim so custom kinds and older/newer peers keep interoperating.
+STATUS_KINDS = frozenset({"lifecycle", "memory", "compacting", "compacted", "warn", "fallback"})
 
 
 def _is_todo_call(tool_name: Any, arguments: Any) -> bool:
