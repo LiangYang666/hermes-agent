@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 
-from acp_adapter.events import make_status_update
+from acp_adapter.events import STATUS_KINDS, make_status_update
 from acp_adapter.gateway_reply import GatewayReplyMixin
 
 
@@ -74,3 +74,23 @@ def test_compaction_kind_survives():
     hermes = _project({"kind": "compacting", "text": "compacting context…"})[0][1].model_dump(
         by_alias=True)["_meta"]["hermes"]
     assert hermes["statusKind"] == "compacting"
+
+
+def test_structured_kinds_carry_any_text_verbatim():
+    """A host branches on ``statusKind`` alone: arbitrary wording + a structured kind survives
+    ``make_status_update`` unchanged (no whitelist that would drop a newer peer's kind)."""
+    assert {"lifecycle", "memory", "compacting", "compacted"} <= STATUS_KINDS
+    for kind in ("memory", "compacted"):
+        update = make_status_update(kind, "  任意文案 arbitrary wording  ")
+        assert update is not None
+        hermes = update.model_dump(by_alias=True)["_meta"]["hermes"]
+        assert hermes["statusKind"] == kind
+        assert hermes["text"] == "任意文案 arbitrary wording"
+
+
+def test_unknown_kind_is_not_dropped():
+    """Backward/forward compatibility: an unrecognised kind is still written verbatim."""
+    update = make_status_update("a_future_kind", "hello")
+    assert update is not None
+    hermes = update.model_dump(by_alias=True)["_meta"]["hermes"]
+    assert hermes["statusKind"] == "a_future_kind"
