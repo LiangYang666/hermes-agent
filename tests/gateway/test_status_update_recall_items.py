@@ -34,6 +34,23 @@ def test_a_local_viewers_status_frame_carries_the_recall_items():
                                             "items": items, "truncated": True})]
 
 
+def test_memory_kind_reaches_the_published_frame_without_regex_guessing():
+    """#134: the producer's structured kind reaches the ACP frame verbatim; a host reads
+    ``statusKind='memory'`` instead of pattern-matching the English sentence."""
+    published = []
+    holder = _holder(published)
+    with patch("gateway.run_turn_progress.local_viewer_turn", lambda runner: True), \
+         patch("gateway.run._prepare_gateway_status_message", lambda *a: "👁️ Hindsight — recalled 2 memories"), \
+         patch("gateway.bot_peer_notices.automatic_notices_allowed", lambda source: True), \
+         patch("gateway.warning_notifications.render_notification",
+               lambda present, **kwargs: present()):
+        TurnRunner._status_callback_sync(holder, "memory", "👁️ Hindsight — recalled 2 memories",
+                                         items=[{"text": "prefers oolong"}])
+    assert published == [("status.update", {"kind": "memory",
+                                            "text": "👁️ Hindsight — recalled 2 memories",
+                                            "items": [{"text": "prefers oolong"}], "truncated": False})]
+
+
 def test_a_status_without_detail_adds_no_keys():
     """A count-only provider keeps the frame byte-identical to what it emitted before."""
     from agent.conversation_compression import CompactionProgressText
