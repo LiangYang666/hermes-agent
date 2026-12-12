@@ -126,6 +126,9 @@ class _FakeAgent:
     def _emit_status(self, _msg):
         pass
 
+    def _emit_status_kind(self, _kind, _msg, *, origin=None, extra=None):
+        pass
+
     def _replay_compression_warning(self):
         pass
 
@@ -618,10 +621,10 @@ def test_pending_cli_message_uses_clean_override_for_api_local_note():
     assert agent._pending_cli_user_message is None
 
 
-def test_recall_indicator_emitted_when_memory_injected():
-    """When prefetch injects memory, the deterministic indicator is emitted — with its items."""
+def test_recall_indicator_emitted_with_memory_kind_when_memory_injected():
+    """When prefetch injects memory, the indicator is emitted as structured ``memory`` kind — with
+    its items — so a host reads ``statusKind`` instead of regex-guessing the sentence (#134)."""
     agent = _FakeAgent()
-    agent._emit_status = MagicMock()
     mm = MagicMock()
     mm.prefetch_all.return_value = "- recalled fact"
     mm.recall_payload.return_value = (
@@ -633,44 +636,49 @@ def test_recall_indicator_emitted_when_memory_injected():
 
     # A substantive query — a trivial prompt ("hi", "hello") skips prefetch_all
     # entirely, so there'd be nothing to indicate. See is_trivial_prompt.
-    _build(agent, user_message="what did we decide about the deploy pipeline?")
+    with patch.object(agent, "_emit_status_kind") as emit_kind:
+        _build(agent, user_message="what did we decide about the deploy pipeline?")
 
-    # The sentence reaches the user; the items ride beside it so a host can expand the count.
-    agent._emit_status.assert_any_call(
-        "👁️ Hindsight — recalled 2 memories",
+    # The sentence reaches the user on the memory rail; the items ride beside it so a host can
+    # expand the count. Nothing goes out on the old lifecycle rail.
+    emit_kind.assert_any_call(
+        "memory", "👁️ Hindsight — recalled 2 memories",
+        origin="memory_recall",
         extra={"items": [{"text": "prefers oolong"}, {"text": "works on agentus"}], "truncated": False},
     )
 
 
 def test_recall_indicator_without_items_keeps_the_old_call_shape():
-    """A provider that only reports a count emits exactly what it emitted before (no empty
-    ``extra``), so count-only providers and their hosts see no new keys at all."""
+    """A provider that only reports a count emits no empty ``extra``, so count-only providers and
+    their hosts see no new keys at all — just the structured ``memory`` kind."""
     agent = _FakeAgent()
-    agent._emit_status = MagicMock()
     mm = MagicMock()
     mm.prefetch_all.return_value = "- recalled fact"
     mm.recall_payload.return_value = ("👁️ Hindsight — recalled 2 memories", [], False)
     agent._memory_manager = mm
 
-    _build(agent, user_message="what did we decide about the deploy pipeline?")
+    with patch.object(agent, "_emit_status_kind") as emit_kind:
+        _build(agent, user_message="what did we decide about the deploy pipeline?")
 
-    agent._emit_status.assert_any_call("👁️ Hindsight — recalled 2 memories", extra=None)
+    emit_kind.assert_any_call(
+        "memory", "👁️ Hindsight — recalled 2 memories", origin="memory_recall", extra=None,
+    )
 
 
 def test_recall_indicator_skipped_when_nothing_injected():
     """No memory injected → describe_recall isn't consulted, nothing emitted."""
     agent = _FakeAgent()
-    agent._emit_status = MagicMock()
     mm = MagicMock()
     mm.prefetch_all.return_value = ""
     agent._memory_manager = mm
 
     # Substantive query so prefetch_all actually runs; it returns nothing, so the
     # indicator path must stay silent (as opposed to being skipped as trivial).
-    _build(agent, user_message="what did we decide about the deploy pipeline?")
+    with patch.object(agent, "_emit_status_kind") as emit_kind:
+        _build(agent, user_message="what did we decide about the deploy pipeline?")
 
     mm.recall_payload.assert_not_called()
-    for call in agent._emit_status.call_args_list:
+    for call in emit_kind.call_args_list:
         assert "👁️" not in str(call)
 
 

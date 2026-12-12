@@ -516,6 +516,12 @@ def session_disabled_toolsets(
     stores this as its ``disabled_toolsets``, so the tool list, the tool_search listing and bridge, MCP refreshes
     and delegate children (which inherit it) all subtract the gated tools in ``_select_tool_names``."""
     from agent.oneshot_footprint import ONESHOT_DISABLED_TOOLSETS
+    # A client can send a stale/mistyped toolset name (Studio handshakes with its own list): selection
+    # silently subtracts nothing, so make that visible without changing the no-op (#137). Judge by the
+    # SAME authority _apply_toolset_selection uses, so plugin/MCP/legacy names are never misreported.
+    for name in disabled or ():
+        if not isinstance(name, str) or not is_known_toolset(name):
+            logger.warning("Unknown toolset '%s' in session disabled_toolsets; ignoring (no tools removed)", name)
     gated = [name for name, platforms in TOOLSET_SESSION_PLATFORMS.items() if platform not in platforms]
     gated += ONESHOT_DISABLED_TOOLSETS if oneshot else ()
     gated = [name for name in gated if name not in (disabled or ())]
@@ -555,6 +561,16 @@ def validate_toolset(name: str) -> bool:
     return (name in {"all", "*"} or name in TOOLSETS or name in RETIRED_CORE_BUNDLES
             or name in _get_plugin_toolset_names() or name in _get_registry_toolset_aliases()
             or (name.startswith("hermes-") and get_toolset(name) is not None))
+
+
+def is_known_toolset(name: str) -> bool:
+    """True when toolset selection actually handles *name* (adds/subtracts its tools).
+
+    Shares the authoritative source with ``_apply_toolset_selection``: built-ins, retired bundles,
+    plugin/MCP toolsets and their aliases, wildcards, and legacy names. A name that fails this is
+    a silent no-op — a typo or a client/server version skew — so callers warn on it (#137).
+    """
+    return validate_toolset(name) or name in _LEGACY_TOOLSET_MAP
 
 
 def create_custom_toolset(name: str, description: str, tools: list[str] | None = None, includes: list[str] | None = None) -> None:
