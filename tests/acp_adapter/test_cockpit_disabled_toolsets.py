@@ -5,6 +5,7 @@ sessions it drives over ACP — a CLI/cron/Studio session must keep its tools. T
 into the session policy at create, and a resume must not silently re-enable it from the profile.
 """
 import json
+import logging
 
 import pytest
 
@@ -12,6 +13,7 @@ from gateway.session_local_editor import validate_editor
 from gateway.session_policy import build_policy
 from gateway.session_policy_refresh import refreshed_policy
 from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from tools.toolsets import session_disabled_toolsets
 
 
 def _policy(tmp_path, **editor):
@@ -135,4 +137,34 @@ def test_build_policy_keeps_all_profile_disables_over_16(tmp_path):
     config = json.loads(policy.config_json)
     assert set(profile_entries) <= set(config['agent']['disabled_toolsets'])
     assert 'todo' in config['agent']['disabled_toolsets']
+
+
+# ── #137: an unknown session-level disabled_toolsets name must not fail silently ──────────────
+def _toolset_warnings(caplog):
+    return [r for r in caplog.records if r.name == 'tools.toolsets' and r.levelno >= logging.WARNING]
+
+
+def test_session_disabled_warns_on_unknown_name(caplog):
+    with caplog.at_level(logging.WARNING, logger='tools.toolsets'):
+        result = session_disabled_toolsets(['no_such_toolset_xyz'], 'acp')
+    # Still a no-op for selection: the unknown name is kept in the list, no tools are subtracted here.
+    assert result is not None
+    assert 'no_such_toolset_xyz' in result
+    assert any('no_such_toolset_xyz' in r.getMessage() for r in _toolset_warnings(caplog))
+
+
+def test_session_disabled_silent_on_builtin_and_legacy_names(caplog):
+    with caplog.at_level(logging.WARNING, logger='tools.toolsets'):
+        session_disabled_toolsets(['todo', 'terminal', 'terminal_tools'], 'acp')
+    assert _toolset_warnings(caplog) == []
+
+
+def test_session_disabled_silent_on_plugin_and_mcp_names(caplog, monkeypatch):
+    """Plugin/MCP names come from the same authority _apply_toolset_selection uses — never warn."""
+    monkeypatch.setattr('tools.toolsets._get_plugin_toolset_names', lambda: ['my-plugin-tools'])
+    monkeypatch.setattr('tools.toolsets._get_registry_toolset_aliases', lambda: {'mcp-alias': 'my-plugin-tools'})
+    monkeypatch.setattr('tools.toolsets.get_toolset', lambda name: {'tools': []} if name == 'hermes-my-mcp' else None)
+    with caplog.at_level(logging.WARNING, logger='tools.toolsets'):
+        session_disabled_toolsets(['my-plugin-tools', 'mcp-alias', 'hermes-my-mcp'], 'acp')
+    assert _toolset_warnings(caplog) == []
 

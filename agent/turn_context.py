@@ -1116,8 +1116,11 @@ def _memory_turn_start_and_prefetch(
         with suppress(Exception):
             _recall_indicator, _recall_items, _recall_truncated = agent._memory_manager.recall_payload()
             if _recall_indicator:
-                agent._emit_status(
-                    _recall_indicator,
+                # Structured kind (#134): a host reads ``statusKind='memory'`` instead of guessing
+                # from the English sentence (the recall items still ride in ``extra``).
+                agent._emit_status_kind(
+                    "memory", _recall_indicator,
+                    origin="memory_recall",
                     extra=({"items": _recall_items, "truncated": _recall_truncated} if _recall_items else None),
                 )
     return ext_prefetch_cache
