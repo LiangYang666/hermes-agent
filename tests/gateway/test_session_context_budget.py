@@ -122,7 +122,9 @@ def test_a_following_session_keeps_its_own_budget_over_the_profiles_window(tmp_p
     profile = {'model': {'default': 'frozen', 'provider': 'p', 'context_length': 999_000}}
     monkeypatch.setattr(run, '_load_gateway_config', lambda *a: profile)
     from tests.gateway.test_session_edit_policy import _runner  # noqa: F401  (shared fixture shape)
-    authority = SimpleNamespace(profile_id=str(tmp_path))
+    from persistence_assembly import open_persistence, profile_scope
+    persistence = open_persistence(profile_scope(home=tmp_path))
+    authority = SimpleNamespace(profile_id=str(tmp_path), persistence=persistence)
     monkeypatch.setattr('gateway.session_policy.profile_config', lambda a: profile)
     follow = build_policy({'source': 'acp', 'cwd': str(tmp_path), 'model': 'frozen',
                            'follow_profile_config': True}, {'model': {'default': 'frozen', 'provider': 'p'}})
@@ -138,3 +140,4 @@ def test_a_following_session_keeps_its_own_budget_over_the_profiles_window(tmp_p
                           'follow_profile_config': True}, {'model': {'default': 'frozen', 'provider': 'p'}})
     assert plain.effective(authority)[0]['model']['context_length'] == 999_000
     assert session_context_pin() is None
+    persistence.close()

@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import re
 
-from hermes_state_keys import CRON_PRINCIPAL_ID
+from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 
 logger = logging.getLogger(__name__)
 

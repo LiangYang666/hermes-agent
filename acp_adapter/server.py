@@ -888,9 +888,11 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
     async def prompt(self, prompt: list[PromptBlock], session_id: str, **kwargs: Any) -> PromptResponse:
         """Run Hermes on the user's prompt and stream events back to the editor."""
-        return await self._run_prompt(prompt, session_id, literal=False)
+        return await self._run_prompt(prompt, session_id, literal=False,
+                                      surface_meta=kwargs.get('hermesStudio'))
 
-    async def _run_prompt(self, prompt: list[PromptBlock], session_id: str, *, literal: bool) -> PromptResponse:
+    async def _run_prompt(self, prompt: list[PromptBlock], session_id: str, *, literal: bool,
+                          surface_meta: Any = None) -> PromptResponse:
         """``prompt()``'s body. ``literal`` (a handed-back /steer) is the user's text as typed: no slash
         command, no cancelled-prompt reattachment."""
         state = await asyncio.to_thread(self.session_manager.get_session, session_id)
@@ -906,8 +908,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         # this direct ACP path must do the same before the turn is claimed. A completion wake has an
         # EMPTY text and lives entirely in this note, so the empty-text guard must see it.
         from gateway.session_surface import admit_surface, submit_surface_fields, surface_note
-        surface_meta = kwargs.get('hermesStudio')
-        surface_v1 = admit_surface(submit_surface_fields(surface_meta)).get('surface_v1', {}) if isinstance(surface_meta, dict) else {}
+        surface_v1 = (admit_surface(submit_surface_fields(surface_meta)).get('surface_v1', {})
+                      if isinstance(surface_meta, dict) else {})
         state.agent._gateway_turn_system_delivery = surface_v1.get('surface') == 'studio-completion'
         surface_notes = surface_note(surface_v1)
         if not user_text and not (isinstance(user_content, list) and user_content) and not surface_notes:
