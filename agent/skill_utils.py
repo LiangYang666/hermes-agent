@@ -332,14 +332,59 @@ def _env_external_skills_dirs() -> list[Path]:
     return out
 
 
+def _session_external_skills_dirs() -> list[Path]:
+    """Skill roots plugins contribute for the current session (``ctx.register_session_skill_dirs``).
+
+    The gateway is one long-lived process serving many sessions, so a per-process env var cannot
+    scope a skill root to the session that asked for it. Skill discovery runs inside the turn with
+    the gateway's session context bound; the chat id is the key a plugin's resolver uses (it is the
+    same agent-side session id a host's identity file is named by). Outside any session (CLI
+    startup, cron, web routes) the context is empty and this contributes nothing. Not cached: the
+    answer is per session and a resolver may change between turns.
+    """
+    try:
+        from gateway.session_context import get_session_env
+        chat_id = (get_session_env("HERMES_SESSION_CHAT_ID", "") or "").strip()
+    except Exception:
+        return []
+    if not chat_id:
+        return []
+    try:
+        from hermes_cli.plugins_session_env import resolve_session_skill_dirs
+        raw = resolve_session_skill_dirs(chat_id)
+    except Exception:
+        logger.debug("session skill dirs lookup failed", exc_info=True)
+        return []
+    local_skills = get_skills_dir().resolve()
+    out: list[Path] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        try:
+            p = _home_relative(_expand_path(entry.strip())).resolve()
+        except OSError:
+            continue
+        if p == local_skills or p in out:
+            continue
+        if p.is_dir():
+            out.append(p)
+        else:
+            logger.debug("session skill dir is not a directory, skipping: %s", p)
+    return out
+
+
 def get_external_skills_dirs() -> list[Path]:
     """Validated, deduplicated ``skills.external_dirs`` (existing dirs only). Entries
     are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped.
     ``HERMES_EXTERNAL_SKILLS_DIRS`` is appended on top of the config list (see
-    :func:`_env_external_skills_dirs`) — it is not cached, because the environment cannot change
-    under a running process while config.yaml can."""
+    :func:`_env_external_skills_dirs`) and session-scoped plugin roots after that (see
+    :func:`_session_external_skills_dirs`) — neither is cached, because the environment and the
+    bound session cannot change under a running process while config.yaml can."""
     dirs = _config_external_skills_dirs()
     for p in _env_external_skills_dirs():
+        if p not in dirs:
+            dirs.append(p)
+    for p in _session_external_skills_dirs():
         if p not in dirs:
             dirs.append(p)
     return dirs
