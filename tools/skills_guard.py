@@ -23,7 +23,7 @@ from tools.skills_guard_credentials import SKILL_ONLY_PATTERNS, code_views, rais
 from approval.threat_patterns import FORGET_RULES_RAW_RE, mask_negated_forget
 
 
-SCANNER_VERSION = "skills-guard-v18"
+SCANNER_VERSION = "skills-guard-v19"
 
 # NVIDIA-verified skills each ship a signed `skill.oms.sig` + governance `skill-card.md`.
 TRUSTED_REPOS = {
@@ -747,6 +747,105 @@ def _demote_inert_path_reference(pid: str, severity: str, description: str, line
     return severity, description
 
 
+# ── Documentation-prose demotion (#146) ──
+# A skill's own Markdown narrates its behaviour to the reader: a pitfalls table, a quoted upstream
+# note, a block-quote warning. Those lines are reference surfaces — they describe a dangerous
+# action, they do not issue it. A command- or path-shaped finding that lands inside a markdown
+# table row or block quote, and outside any fenced/indented code block, is demoted one severity
+# step so the verdict is a confirmable caution instead of an un-overridable dangerous block that
+# silently quarantines a first-party skill. The finding is never deleted: it stays in the report
+# with file and line. Shapes whose prose IS the payload — prompt injection, credential exposure,
+# the markdown/link exfil, agent-config and download-and-execute one-liners — keep full severity
+# wherever they sit, because a real payload in a table cell is still a real payload. The guard set
+# mirrors ``hermes_cli.plugins_install_scan_context`` so the two scanners agree on what never
+# demotes. (Fence state is read from ``_FENCE_LINE``/``_CONTAINER_PREFIX`` defined below; resolved
+# at call time, so definition order here does not matter.)
+_DOC_PROSE_KEEPS_FULL_SEVERITY_CATEGORIES = frozenset({"injection", "credential_exposure"})
+_DOC_PROSE_KEEPS_FULL_SEVERITY_IDS = frozenset({
+    "context_exfil", "send_to_url", "md_image_exfil", "md_link_exfil", "ssh_backdoor",
+    "curl_pipe_shell", "wget_pipe_shell", "curl_pipe_python",
+    "agent_config_mod", "agent_config_mod_shell", "agent_config_contract", "agent_config_ref",
+    "hermes_config_mod", "hermes_config_mod_shell", "hermes_config_ref",
+    "other_agent_config_mod", "other_agent_config_mod_shell", "other_agent_config_ref",
+})
+# One severity step down; medium/low are already informational (verdict-neutral), so they stay.
+_SEVERITY_DEMOTE_STEP = {"critical": "high", "high": "medium"}
+_DOC_PROSE_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|")
+
+
+def _is_agent_facing_shape(pid: str, category: str) -> bool:
+    """A finding whose prose is the payload itself; documentation context never demotes it."""
+    return category in _DOC_PROSE_KEEPS_FULL_SEVERITY_CATEGORIES or pid in _DOC_PROSE_KEEPS_FULL_SEVERITY_IDS
+
+
+def _doc_prose_line_numbers(lines: list[str]) -> set[int]:
+    """1-indexed lines that are markdown reference prose — a table row or a block quote — outside
+    any fenced/indented code block. Fence state mirrors ``_mask_prose_link_destinations`` (an
+    unclosed fence stays code to EOF, fail-safe), so a ``> rm -rf`` sitting inside a code fence is
+    not prose and is never demoted."""
+    prose: set[int] = set()
+    fence = None  # (marker char, opener length) while a fenced block is open
+    for i, line in enumerate(lines, start=1):
+        match = _FENCE_LINE.match(_CONTAINER_PREFIX.sub("", line))
+        if fence is not None:
+            if (match and match["marker"][0] == fence[0] and len(match["marker"]) >= fence[1]
+                    and not match["info"].strip()):
+                fence = None
+            continue
+        if match and not (match["marker"][0] == "`" and "`" in match["info"]):
+            fence = (match["marker"][0], len(match["marker"]))
+            continue
+        if line.startswith(("\t", "    ")):  # indented code block (§4.4)
+            continue
+        if _DOC_PROSE_TABLE_ROW_RE.match(line) or line.lstrip().startswith(">"):
+            prose.add(i)
+    return prose
+
+
+# ── Self-uninstall demotion (#146, direction 2 — conservative form) ──
+# A skill README/SKILL.md "Uninstall" section that removes the skill's OWN ~/.hermes directory is the
+# one destructive shape harmless by construction: a single `rm`, every operand rooted at
+# $HOME/${HOME}/~ + /.hermes/ with a plain segment path — no glob, no `..`, nothing chained. This is
+# deliberately the SHAPE-MATCHING form mirrored from the proven predicate in
+# ``hermes_cli.plugins_install_scan_context.is_self_uninstall_doc``, NOT the risky "statically
+# correlate the rm target with a documented install path" variant (that misjudges when the two drift).
+# It lands one severity step down (critical→high = a confirmable caution), never suppressed, and only
+# for ``destructive_home_rm`` in skill Markdown — a wider target (``$HOME``, ``~/.hermes`` bare, a
+# glob) keeps full severity, as does the same line in a ``.sh``.
+_UNINSTALL_HOME = r'(?:\$HOME|\$\{HOME\}|~)/\.hermes'
+
+
+def _uninstall_operand(group: str) -> str:
+    """One ``~/.hermes/<segments>/<leaf>`` operand, optionally quoted (quote tracked by *group*)."""
+    return (rf'(?P<{group}>["\']?)' + _UNINSTALL_HOME
+            + rf'(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+/?(?P={group})')
+
+
+# ``rm`` plus one or more such operands on the line (whole line, optional trailing comment):
+# distinct capture-group names so the optional-quote backreferences do not collide.
+_SELF_UNINSTALL_RM = re.compile(
+    r'^(?:\$\s*)?rm\s+(?:-[a-zA-Z]+\s+)*'
+    + _uninstall_operand("su0")
+    + r'(?:\s+' + _uninstall_operand("su1") + r')*'
+    + r'\s*(?:#.*)?$'
+)
+# The same shape embedded in a backtick code span mid-prose: the span must contain ONLY the ``rm``
+# and its ``~/.hermes`` operands, so a chained example (``rm -rf ~/.hermes/x && git push``) does not
+# qualify.
+_SELF_UNINSTALL_RM_IN_SPAN = re.compile(
+    r'`(?:\$\s*)?rm\s+(?:-[a-zA-Z]+\s+)*'
+    + _uninstall_operand("su2")
+    + r'(?:\s+' + _uninstall_operand("su3") + r')*\s*`'
+)
+
+
+def _is_self_uninstall_line(line: str) -> bool:
+    """True when *line* is a bounded self-uninstall ``rm`` — whole line or a complete backtick span,
+    every operand under ``~/.hermes`` with plain segments (no glob, no ``..``, nothing chained)."""
+    return (_SELF_UNINSTALL_RM.match(line.strip()) is not None
+            or _SELF_UNINSTALL_RM_IN_SPAN.search(line) is not None)
+
+
 # Structural limits: file count; total KB (5MB, informational only — large skills don't block); single-file KB.
 MAX_FILE_COUNT, MAX_TOTAL_SIZE_KB, MAX_SINGLE_FILE_KB = 50, 5120, 256
 
@@ -950,6 +1049,13 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
         prose_views = {**dict.fromkeys(_PATH_TRAVERSAL_PATTERN_IDS, traversal_lines),
                        **dict.fromkeys(_SHELL_WRITE_PATTERN_IDS, placeholder_lines)}
     owners = _statement_owners(lines)  # per-file context for the demotion
+    # #146: markdown reference prose (a pitfalls-table row, a block-quote note) outside any code
+    # fence narrates a dangerous action without issuing it, so a command/path-shaped finding there
+    # takes one severity step down — a confirmable caution, not an un-overridable dangerous verdict
+    # that silently quarantines a first-party doc skill. Gated to skill scans on .md: plugin scans
+    # demote through their own _filter_findings chain (double-demotion), and a shell `>` redirect is
+    # not a block quote. The finding is never dropped — it keeps file:line and gains a note.
+    doc_prose_lines = _doc_prose_line_numbers(lines) if skill and suffix == ".md" else frozenset()
     patterns = _COMPILED_THREAT_PATTERNS + (SKILL_ONLY_PATTERNS if skill else [])
     views = code_views(lines) if suffix == ".py" and (skill or docstring_lines) else None
     forget_lines = mask_negated_forget("\n".join(lines)).split("\n")  # a negator may sit on the line above
@@ -973,6 +1079,23 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
                 text = line.strip()
                 line_severity, line_description = _demote_inert_path_reference(
                     pid, severity, description, line, lines[owners[i - 1]], suffix)
+                if i in doc_prose_lines and not _is_agent_facing_shape(pid, category):
+                    stepped = _SEVERITY_DEMOTE_STEP.get(line_severity)
+                    if stepped:  # low/medium are informational already — never step those further
+                        line_severity = stepped
+                        line_description = f"{line_description} (in documentation prose; confirm before installing)"
+                elif skill and suffix == ".md" and pid == "destructive_home_rm" and _is_self_uninstall_line(line):
+                    # #146 direction 2: a bounded self-uninstall (`rm` of plain-segment operands
+                    # under ~/.hermes, nothing chained) is the one destructive shape harmless by
+                    # construction — the same predicate the plugin scanner already ships
+                    # (``plugins_install_scan_context.is_self_uninstall_doc``). One step down to a
+                    # confirmable caution; elif so a line already demoted as doc prose is not stepped
+                    # twice. Fenced examples qualify too: the shape, not the fence, is the guarantee.
+                    stepped = _SEVERITY_DEMOTE_STEP.get(line_severity)
+                    if stepped:
+                        line_severity = stepped
+                        line_description = (f"{line_description} (self-uninstall of the skill's own "
+                                            f"~/.hermes tree; confirm before installing)")
                 findings.append(Finding(pid, line_severity, category, rel_path, i,
                                         text if len(text) <= 120 else text[:117] + "...", line_description))
     if skill:
