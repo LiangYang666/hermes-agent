@@ -346,9 +346,16 @@ def _set_project_skills(connection, policy, value):
         if not isinstance(skills_cfg, dict):
             skills_cfg = {}
             cfg['skills'] = skills_cfg
-        return apply_project_root_decision(skills_cfg, root, pick)
+        changed = apply_project_root_decision(skills_cfg, root, pick)
+        # `_write_profile_config` 的契约是 ``edit(raw) -> (result, written leaves)``：leaves 是点号键，
+        # 供 managed scope 求交集（与 `_set_display` 同款）。两个 list 是同一个问题的正反答案，所以
+        # 两个都报、且**不论本次有没有改动都报** —— managed 钉住其一时即使值已相同也整条拒绝，
+        # 这正是契约方 docstring 里「even one set to the value the raw file already holds」那条。
+        return {'changed': changed}, (
+            'skills.trusted_project_dirs', 'skills.project_skills_ignored',
+        )
 
-    changed = _write_profile_config(connection, _edit)
+    changed = _write_profile_config(connection, _edit)['changed']
     if changed:
         # The skills section is built per turn; dropping the cache is what makes the NEXT turn
         # load (or stop loading) this repo's skills — the same call skills reload uses.
