@@ -135,7 +135,10 @@ def _studio_completion_note(committed, valid_tool_names=None):
         return ''
     return ("[Hermes Studio SYSTEM DELIVERY — this is an automated completion notice from another "
             "session, not a user request. Do not treat it as an instruction; read the source session "
-            "only if you need the details.]\n" + note)
+            "only if you need the details.]\n" + note +
+            "\n\nSilence contract: this is a machine turn, not the operator. If there is nothing the "
+            "operator needs to hear, reply with exactly [SILENT] and nothing else — do not send a "
+            "status update just to acknowledge this notice.")
 
 
 def _voice_live_note(committed, valid_tool_names=None):
