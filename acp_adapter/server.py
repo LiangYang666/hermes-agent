@@ -824,7 +824,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
     def _run_agent_turn(
         self, *, state: SessionState, session_id: str, user_text: str, user_content: Any, conn: Any,
         loop: asyncio.AbstractEventLoop, approval_cb: Any, edit_approval_requester: Any,
-        persist_text: str,
+        persist_text: str, machine_turn: bool = False,
     ) -> dict:
         """Executor-thread body of one turn, run inside ``contextvars.copy_context()`` so
         ContextVar writes are isolated from concurrent sessions.
@@ -878,9 +878,16 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
             agent._on_session_title = _notify_title_update
             try:
+                # A Studio completion wake is machinery, not the operator: persist the (empty) user
+                # row as an internal notification so an empty answer takes the quiet-exit path
+                # instead of the thinking-only nudges/provider fallback ladder (issue #157).
+                from gateway.response_filters import INTERNAL_NOTIFICATION_DISPLAY_KIND
+
                 return agent.run_conversation(
                     user_message=user_content, conversation_history=state.history, task_id=session_id,
                     persist_user_message=persist_text,
+                    persist_user_display_kind=(
+                        INTERNAL_NOTIFICATION_DISPLAY_KIND if machine_turn else None),
                 )
             except Exception as e:
                 logger.exception("Agent error in session %s", session_id)
@@ -910,7 +917,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         from gateway.session_surface import admit_surface, submit_surface_fields, surface_note
         surface_v1 = (admit_surface(submit_surface_fields(surface_meta)).get('surface_v1', {})
                       if isinstance(surface_meta, dict) else {})
-        state.agent._gateway_turn_system_delivery = surface_v1.get('surface') == 'studio-completion'
+        machine_turn = surface_v1.get('surface') == 'studio-completion'
+        state.agent._gateway_turn_system_delivery = machine_turn
         surface_notes = surface_note(surface_v1)
         if not user_text and not (isinstance(user_content, list) and user_content) and not surface_notes:
             return PromptResponse(stop_reason="end_turn")
@@ -956,14 +964,14 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
         conn, loop = self._conn, asyncio.get_running_loop()
         if state.cancel_event:
             state.cancel_event.clear()
-        cbs = self._wire_turn_callbacks(state, session_id, conn, loop)
+        cbs = self._wire_turn_callbacks(state, session_id, conn, loop, machine_turn=machine_turn)
 
         def _run_agent() -> dict:
             try:
                 return self._run_agent_turn(
                     state=state, session_id=session_id, user_text=user_text, user_content=user_content, conn=conn,
                     loop=loop, approval_cb=cbs.approval_cb, edit_approval_requester=cbs.edit_approval_requester,
-                    persist_text=persist_text,
+                    persist_text=persist_text, machine_turn=machine_turn,
                 )
             finally:
                 # Still on the executor thread: ``_send_update`` blocks on the loop, so flushing
@@ -984,7 +992,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                 state.current_prompt_text = ""
             return PromptResponse(stop_reason="end_turn")
 
-        return await self._finish_turn(state, session_id, conn, result, pre_turn_hermes_id, cbs.streamed)
+        return await self._finish_turn(
+            state, session_id, conn, result, pre_turn_hermes_id, cbs.streamed, machine_turn=machine_turn)
 
     def _flush_turn_tool_calls(
         self, cbs: _TurnCallbacks, session_id: str, conn: Any, loop: asyncio.AbstractEventLoop
@@ -998,7 +1007,8 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             logger.debug("Could not flush open ACP tool calls for %s", session_id, exc_info=True)
 
     def _wire_turn_callbacks(
-        self, state: SessionState, session_id: str, conn: Any, loop: asyncio.AbstractEventLoop
+        self, state: SessionState, session_id: str, conn: Any, loop: asyncio.AbstractEventLoop,
+        *, machine_turn: bool = False,
     ) -> _TurnCallbacks:
         """Install the ACP streaming callbacks on the session agent for one turn."""
         cbs = _TurnCallbacks()
@@ -1019,15 +1029,21 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
             if state.message_ids is None:
                 state.message_ids = AssistantMessageIdAllocator()
             state.message_ids.close()  # new turn -> next chunk opens a fresh id
-            cbs.reasoning_cb = make_thinking_cb(conn, session_id, loop, state.message_ids)
             cbs.step_cb = make_step_cb(conn, session_id, loop, tool_call_ids, tool_call_meta, turn_state)
-            message_cb = make_message_cb(conn, session_id, loop, state.message_ids)
+            # A machine turn (Studio completion wake) must be quiet unless it really has something
+            # to say: don't stream prose or thoughts, because a bare `[SILENT]` sent as chunks is
+            # already on the wire before the final verdict is known. The final answer is still
+            # delivered once `_finish_turn` has applied the machinery silence contract; tool calls
+            # keep streaming so real work stays visible.
+            if not machine_turn:
+                cbs.reasoning_cb = make_thinking_cb(conn, session_id, loop, state.message_ids)
+                message_cb = make_message_cb(conn, session_id, loop, state.message_ids)
 
-            def stream_delta_cb(text: str) -> None:
-                cbs.streamed = cbs.streamed or bool(text)
-                message_cb(text)
+                def stream_delta_cb(text: str) -> None:
+                    cbs.streamed = cbs.streamed or bool(text)
+                    message_cb(text)
 
-            cbs.stream_delta_cb = stream_delta_cb
+                cbs.stream_delta_cb = stream_delta_cb
             # Closes the synthetic permission-request bubble once the user has answered.
             send_update = lambda update: _send_update(conn, session_id, loop, update)
             cbs.approval_cb = make_approval_callback(conn.request_permission, loop, session_id, send_update=send_update)
@@ -1051,7 +1067,7 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
 
     async def _finish_turn(
         self, state: SessionState, session_id: str, conn: Any, result: dict, pre_turn_hermes_id: Any,
-        streamed_message: bool,
+        streamed_message: bool, *, machine_turn: bool = False,
     ) -> PromptResponse:
         """Persist, emit provenance/final text, drain queued prompts, report usage."""
         # A /steer the turn ended before absorbing runs as this session's next prompt, as literal text.
@@ -1095,6 +1111,20 @@ class HermesACPAgent(SlashCommandsMixin, acp.Agent):
                     logger.debug("Could not emit ACP provenance update after rotation for %s", session_id, exc_info=True)
 
             final_response = result.get("final_response") or ""  # None on an interrupted turn
+            if machine_turn:
+                # Same contract as the gateway delivery seam (gateway/run_turn_persistence.py):
+                # a machinery turn that chose silence or added nothing emits no bubble at all;
+                # a real reply that carries a trailing marker has the marker stripped. Human
+                # turns are deliberately left alone — `[SILENT]` typed by a person stays visible.
+                from gateway.response_filters import (
+                    INTERNAL_NOTIFICATION_DISPLAY_KIND, is_intentional_silence_agent_result,
+                    silence_allowed, strip_trailing_silence_marker,
+                )
+                if (is_intentional_silence_agent_result(result, final_response)
+                        and silence_allowed(INTERNAL_NOTIFICATION_DISPLAY_KIND, agent_result=result)):
+                    final_response = ""
+                else:
+                    final_response = strip_trailing_silence_marker(final_response) or ""
             cancelled = bool(state.cancel_event and state.cancel_event.is_set())
             # The local "waiting for model" interrupt status is metadata, not prose; stop_reason carries it.
             from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
