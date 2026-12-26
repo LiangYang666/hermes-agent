@@ -683,6 +683,7 @@ class _RunLaunch:
     agent_kwargs: dict  # ``_create_agent`` keyword arguments (prompt, model overrides, route, room policy)
     request_profile: Any
     turn_author: Optional[dict[str, Any]] = None  # memory-attribution label only; grants nothing
+    client: Optional[dict[str, Any]] = None  # self-declared client label, only for an if_busy steer join
     admission: Any = None
     walked_from: Optional[str] = None  # the swept stored session the chain moved past (``bind_api_steps``)
 
@@ -902,6 +903,10 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
         turn_author = _api_server._request_turn_author(body)
     except ValueError as exc:
         return _json_error(_openai_error, str(exc), code="invalid_author", status=400)
+    try:
+        client = _api_server._request_client_label(body)
+    except ValueError as exc:
+        return _json_error(_openai_error, str(exc), code="invalid_client", status=400)
     conversation_history, instructions, stored_session_id, history_err, walked_from = await _resolve_chained_history(
         self, body, raw_input, _openai_error=_openai_error)
     if history_err is not None:
@@ -979,7 +984,8 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
                 route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
                 **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
             request_profile=_api_server._api_request_profile.get(),
-            turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
+            turn_author=turn_author, client=client,
+            walked_from=walked_from if session_id == stored_session_id else None)
         # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
         # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
         # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
@@ -1573,6 +1579,10 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         return _json_error(
             _openai_error, "Missing non-empty steer text; expected 'input', 'message', or 'text'.",
             code="invalid_steer_input", status=400)
+    try:
+        client = _api_server._request_client_label(body)
+    except ValueError as exc:
+        return _json_error(_openai_error, str(exc), code="invalid_client", status=400)
     if owned is not None:
         from gateway.session_contract import SessionRef
         authority, row = owned
@@ -1581,13 +1591,14 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
             # Before the claimed turn adopts its agent the steer is latched for that agent.
             agent, latched = await authority.with_running_generation_async(
                 sid, row['generation'],
-                lambda: authority.steer_agent(SessionRef(authority.profile_id, sid), row['generation'], steer_text))
+                lambda: authority.steer_agent(SessionRef(authority.profile_id, sid), row['generation'], steer_text,
+                                              client=client, sender=row.get('principal_id')))
         except (KeyError, AuthorityRefusal):
             agent = None
         if not latched and not hasattr(agent, "steer"):
             return _steer_refused(_openai_error, run_id)
         if latched:
-            _person_steer_joined(owned)
+            _person_steer_joined(owned, client=client)
             _mark_run_event(self, run_id, "run.steered", accepted=True)
             return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
     try:
@@ -1599,18 +1610,20 @@ async def _handle_steer_run(self, request: web.Request, *, _api_server) -> web.R
         return _json_error(
             _openai_error, f"Run did not accept steer text: {run_id}", code="steer_not_accepted", status=409)
     if owned is not None:
-        _person_steer_joined(owned)
+        _person_steer_joined(owned, client=client)
     _mark_run_event(self, run_id, "run.steered", accepted=True)
     return web.json_response({"object": "hermes.run.steer", "run_id": run_id, "accepted": True})
 
 
-def _person_steer_joined(owned):
-    """An accepted steer into an owned run's turn: it now carries the caller's input too."""
+def _person_steer_joined(owned, *, client=None):
+    """An accepted steer into an owned run's turn: it now carries the caller's input too, the
+    caller's declared *client* label (when given) and the API principal as the joining sender."""
     from gateway.session_busy_controls import person_input_joined
     from gateway.session_contract import SessionRef
     authority, row = owned
     try:
-        person_input_joined(authority, SessionRef(authority.profile_id, row['target_session_id']))
+        person_input_joined(authority, SessionRef(authority.profile_id, row['target_session_id']),
+                            client=client, sender=row.get('principal_id'))
     except KeyError:
         pass  # the session left the authority meanwhile: no turn to clear
 

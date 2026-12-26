@@ -76,7 +76,8 @@ async def _steer(adapter, authority, ref, row, head, launch):
     # As ``prompt.steer_queued``: a running goal yields to the steered text.
     yield_goal = await asyncio.to_thread(has_running_goal, authority, ref)
     await transfer_to_running(authority, ref, row["admission_id"], launch.user_message,
-                              generation=head["generation"], yield_goal=yield_goal)
+                              generation=head["generation"], yield_goal=yield_goal,
+                              client=launch.client, sender=row.get("principal_id"))
     return "steered"
 
 

@@ -32,11 +32,12 @@ async def _busy_session(tmp_path, monkeypatch):
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     db = storage_handle(tmp_path)
     agent, adopted, release = Agent(), asyncio.Event(), threading.Event()
-    seen = {"texts": [], "steers": []}
+    seen = {"texts": [], "steers": [], "events": []}
 
     async def answer(event):
         from gateway.session_results import execution_result
         authority = runner.session_authority
+        seen["events"].append(event)
         seen["texts"].append(event.text)
         if len(seen["texts"]) == 1:
             sid = next(iter(authority.sessions))
@@ -56,6 +57,8 @@ async def _busy_session(tmp_path, monkeypatch):
 
     runner = SimpleNamespace(session_store=store, _draining=False, _handle_message=answer,
                              _cached_agent_for=lambda route: agent, persistence=db)
+    runner._peek_session_state = lambda key: SimpleNamespace(
+        turn=SimpleNamespace(running_event=lambda: seen["events"][-1] if seen["events"] else None))
     await initialize_session_authority(runner, profile_id="default", instance_id="api-if-busy")
     adapter = _adapter(runner, db)
     runner._adapter_for_source = lambda source: adapter
@@ -124,6 +127,28 @@ async def test_if_busy_names_its_delivery_and_a_queued_run_can_be_withdrawn(tmp_
         assert env.seen["steers"] == ["also update the docs"], "the steer reached the running turn"
         assert "wait your turn" not in env.seen["texts"], "a withdrawn run never executes"
         assert "also update the docs" not in env.seen["texts"], "a steered run is not also its own turn"
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
+async def test_if_busy_steer_applies_the_joining_runs_client_label(tmp_path, monkeypatch):
+    env = await _busy_session(tmp_path, monkeypatch)
+    try:
+        status, bad = await _post(env, "steer", "also the docs", {"client": {"name": "Not A Client!"}})
+        assert status == 400, bad
+        assert bad["error"]["code"] == "invalid_client"
+        assert env.seen["steers"] == [] and env.seen["events"][0].turn_client() is None
+
+        label = {"name": "hermes-peer", "version": "0.9.0"}
+        status, steered = await _post(env, "steer", "also the docs", {"client": label})
+        assert (status, steered["delivery"]) == (202, "steered")
+        event = env.seen["events"][0]
+        assert event.turn_client() == label, "the joining run's declared client must reach the running turn"
+        assert event.turn_origin() is None
+        env.release.set()
+        assert (await _status(env, env.head_id, {"completed"}))["status"] == "completed"
+        assert env.seen["steers"] == ["also the docs"]
     finally:
         await env.close()
 

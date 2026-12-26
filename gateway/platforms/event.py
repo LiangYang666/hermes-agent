@@ -309,6 +309,29 @@ class MessageEvent:
             event = getattr(event, "_rewritten_from", None)
         return None
 
+    def person_joined(self, *, client: Any = None, sender: Any = None) -> None:
+        """A person's input (an accepted steer or redirect) joined this turn.
+
+        The turn no longer runs only what a Hermes producer started (``clear_turn_origin``), and
+        *client*, when given, becomes the ``turn_client`` override (``set_turn_client``). *sender*
+        (the joining party's sender id) converges the turn's actor exactly as ``absorb_turn_input``
+        does for a merged message: a turn whose sender is not that sender has no single actor, so
+        ``user_id`` "" exports none and a narrowed approval binds to approvers and admins only; a
+        turn already cleared (``""``) stays cleared, and an unknown (*sender* ``None``) join leaves
+        the actor as it was. Text joining a realtime voice consult keeps BOTH contracts
+        (``_absorb_voice_consult``): the consult still completes and its reply also posts as text.
+        """
+        self.clear_turn_origin()
+        if client is not None:
+            self.set_turn_client(client)
+        if sender is not None:
+            from gateway.owner_identity import same_owner
+            current = self.sender_id()
+            if not (current and same_owner(str(current), str(sender))):
+                self.user_id = self.user_name = ""
+        if self.voice_consult:
+            self.voice_consult = self.voice_text_mirror = True
+
     def accept_interrupt(self) -> None:
         """The runner's stop/reset handler ran (past admission and slash access): the receiving adapter
         may cancel the session's turn. Marks every event this one was rewritten from, since the adapter
