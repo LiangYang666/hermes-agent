@@ -754,6 +754,21 @@ def get_active_message_watermark(holder: StoreHolder, session_id: str) -> int:
     return int(row[0]) if row is not None else 0
 
 
+def get_latest_active_summary(holder: ReadHolder, session_id: str) -> Optional[tuple[int, Optional[str]]]:
+    """``(id, message_uid)`` of the newest active compaction-summary row, or ``None``.
+    Identity only (never the summary body): a foreground turn polls this per model call to detect
+    an in-place compaction committed by another path."""
+    if not session_id:
+        return None
+    row = holder._read_one(
+        "SELECT id, message_uid FROM messages WHERE session_id = ? AND active = 1 AND _compressed_summary = 1 "
+        "ORDER BY id DESC LIMIT 1", (session_id,))
+    if row is None:
+        return None
+    uid = row[1] if len(row) > 1 else None
+    return int(row[0]), (str(uid) if uid else None)
+
+
 def _tail_rows_after_watermark(holder: StoreHolder, conn, sql: str, params) -> tuple[list[int], int]:
     """``(ids, tool_call_count)`` of the concurrent-tail rows selected by *sql* (``SELECT id, tool_calls``)."""
     rows = conn.execute(sql, params).fetchall()

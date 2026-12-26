@@ -34,6 +34,7 @@ __all__ = [
     "BatchAppendProgress",
     "BatchAppendResult",
     "CompactionResult",
+    "CompactionSummaryMarker",
     "CompressionCooldown",
     "ConversationMessage",
     "ConversationPeer",
@@ -510,6 +511,16 @@ class Watermark:
     """The newest active row id at compression start; ``last_active`` ``None`` means no active row existed."""
 
     last_active: Optional[MessageId]
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionSummaryMarker:
+    """Identity of a session's newest active compaction-summary row (id + message uid only, no body).
+    A foreground turn compares this cheap marker with its in-memory transcript to detect that another
+    path committed an in-place compaction and to adopt the new summary at the next model-call boundary."""
+
+    row_id: MessageId
+    message_uid: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1312,6 +1323,10 @@ class MessageRepository(Protocol):
 
     def active_watermark(self, session_id: SessionId) -> Watermark:
         """The newest active row id, ``Watermark(None)`` when the session has no active row."""
+        ...
+
+    def latest_active_summary(self, session_id: SessionId) -> Optional[CompactionSummaryMarker]:
+        """Identity of the newest active compaction-summary row, or ``None``. Cheap: id + uid, no content."""
         ...
 
     def count_all(self) -> int:

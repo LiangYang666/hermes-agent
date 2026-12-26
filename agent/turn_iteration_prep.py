@@ -210,6 +210,14 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
+    # Adopt a background in-place compaction that committed since the previous model call:
+    # at this pre-request boundary the turn's live tail can be preserved without blocking
+    # the foreground while the summary is still running.
+    from agent.conversation_compression_adoption import maybe_adopt_external_compaction
+    _adoption = maybe_adopt_external_compaction(agent, messages, current_turn_user_idx)
+    if _adoption is not None:
+        current_turn_user_idx = _adoption.current_turn_user_idx
+
     # Deliver a /steer sent during the last API call THIS iteration, but only when a tool result
     # is the live tail: it is appended there as a standalone user row (never smeared onto the
     # tool row, never inserted mid-list). Otherwise it stays buffered for the post-tool drain or

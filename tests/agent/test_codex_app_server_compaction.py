@@ -4,7 +4,12 @@ from types import SimpleNamespace
 import pytest
 
 from agent.codex_runtime import _record_codex_app_server_compaction
-from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS, compress_context
+from agent.conversation_compression import (
+    COMPACTION_ABORTED_STATUS,
+    COMPACTION_DONE_STATUS,
+    COMPACTION_STATUS,
+    compress_context,
+)
 from agent.transports.codex_app_server_session import TurnResult
 
 
@@ -175,7 +180,25 @@ def test_codex_app_server_compression_failure_preserves_bookkeeping():
     assert agent.status_events == [
         ("lifecycle", COMPACTION_STATUS),
         ("warn", "⚠ Codex app-server compaction failed: compact failed"),
+        ("compacted", COMPACTION_ABORTED_STATUS),
     ]
+    assert ("compacted", COMPACTION_DONE_STATUS) not in agent.status_events
+
+
+def test_codex_compaction_exception_emits_non_success_terminal_and_reraises():
+    agent = DummyAgent(TurnResult(thread_id="thread-1", turn_id="compact-turn-1"))
+    agent._codex_session.compact_thread = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    messages = [{"role": "user", "content": "hi"}]
+
+    try:
+        compress_context(agent, messages, "system", approx_tokens=100000, force=True)
+    except RuntimeError as exc:
+        assert "boom" in str(exc)
+    else:
+        raise AssertionError("exception should propagate")
+
+    assert agent.status_events[-1] == ("compacted", COMPACTION_ABORTED_STATUS)
+    assert ("compacted", COMPACTION_DONE_STATUS) not in agent.status_events
 
 
 

@@ -232,9 +232,10 @@ class CompactionLifecycle:
     paths keep the terminal edge suppressed."""
 
     def __init__(self, agent: EngineOwner, status_emitted: bool, *, deferred: bool,
-                 emit_done: Callable[[], None]) -> None:
+                 emit_done: Callable[[], None], emit_aborted: Callable[[], None] | None = None) -> None:
         self._agent = agent
         self._emit_done = emit_done
+        self._emit_aborted = emit_aborted
         self.status_emitted = status_emitted
         self._done_emitted = False
         self.commit_status = "aborted"
@@ -261,8 +262,13 @@ class CompactionLifecycle:
             return
         self._done_emitted = True
         self._end_engine_attempt()
-        # Suppressed start → no terminal edge. Non-compacting aborts (lock contender,
-        # cancelled fence) opt in via force_terminal so clients can retire their phase.
-        # Failure warnings go through _emit_warning and are never suppressed here.
-        if self.status_emitted and (self.commit_status == "committed" or force_terminal):
-            self._emit_done()
+        # A start never shown needs no terminal edge. Once a start was shown, every exit
+        # (committed or not) retires the phase; success wording only for a durable commit,
+        # an explicit non-success wording for aborted/cancelled/failed attempts (#165).
+        if self.status_emitted:
+            if self.commit_status == "committed":
+                self._emit_done()
+            elif self._emit_aborted is not None:
+                self._emit_aborted()
+            elif force_terminal:
+                self._emit_done()

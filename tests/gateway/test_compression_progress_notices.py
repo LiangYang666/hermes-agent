@@ -17,6 +17,7 @@ import pytest
 
 import gateway.run as gateway_run
 from agent.conversation_compression import (
+    COMPACTION_ABORTED_STATUS,
     COMPACTION_DONE_STATUS,
     COMPRESSION_REFUSED_WOULD_GROW_WARNING,
     ROUTINE_COMPRESSION_STATUS_SAMPLES,
@@ -81,20 +82,23 @@ def test_enabled_still_suppresses_non_compression_noise(
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "default"])
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)
-def test_compaction_completion_notice_respects_progress_notices_gate(
-    monkeypatch, platform, enabled
+@pytest.mark.parametrize("message", [COMPACTION_ABORTED_STATUS, COMPACTION_DONE_STATUS], ids=["aborted", "committed"])
+def test_compaction_terminal_notice_respects_progress_notices_gate_and_carries_truthful_text(
+    monkeypatch, platform, enabled, message
 ):
-    """The completion edge follows the same opt-in gate as the start edge."""
+    """Both terminal edges follow the opt-in gate; aborted keeps its non-success wording."""
     monkeypatch.setattr(
         gateway_run,
         "_load_gateway_config",
         lambda: {"compression": {"progress_notices": enabled}},
     )
-    result = _prepare_gateway_status_message(platform, "compacted", COMPACTION_DONE_STATUS)
+    result = _prepare_gateway_status_message(platform, "compacted", message)
     if enabled:
-        assert result == COMPACTION_DONE_STATUS
+        assert result == message
     else:
         assert result is None
+    if message is COMPACTION_ABORTED_STATUS:
+        assert "complete" not in message.lower()
 
 
 def test_enabled_gate_does_not_leak_to_raw_platforms(progress_notices_enabled):

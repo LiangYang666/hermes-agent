@@ -100,6 +100,10 @@ COMPACTION_HEARTBEAT_STATUS = CompactionProgressText(
 )
 
 COMPACTION_DONE_STATUS = "✓ Context compaction complete — continuing turn..."
+# A started compaction that stopped without committing is NOT a success. It still emits the
+# structured terminal edge (kind ``compacted``) so clients can retire their compaction phase,
+# but the text must never claim the transcript was compacted.
+COMPACTION_ABORTED_STATUS = "Context compaction stopped — conversation unchanged."
 
 
 def _strip_marker_for_comparison(msgs: Any) -> Any:
@@ -112,13 +116,21 @@ def _strip_marker_for_comparison(msgs: Any) -> Any:
     return [{k: v for k, v in m.items() if k != _DB_PERSISTED_MARKER} if isinstance(m, dict) else m for m in msgs]
 
 
-def _emit_compaction_done(agent: Any) -> None:
-    """Emit the structured terminal edge for a started compaction."""
+def _emit_compaction_terminal(agent: Any, *, committed: bool) -> None:
+    """Emit the structured terminal edge for a started compaction.
+    Only a durable commit may use the success text; aborts/contenders/stale stops use the
+    explicit non-success wording while keeping the ``compacted`` kind clients key on."""
     status_callback = getattr(agent, "status_callback", None)
     if not status_callback:
         return
+    message = COMPACTION_DONE_STATUS if committed else COMPACTION_ABORTED_STATUS
     with _swallow('status_callback error in compaction completion', exc_info=True):
-        status_callback("compacted", COMPACTION_DONE_STATUS)
+        status_callback("compacted", message)
+
+
+def _emit_compaction_done(agent: Any) -> None:
+    """Emit the successful terminal edge for a committed compaction (kept for callers)."""
+    _emit_compaction_terminal(agent, committed=True)
 
 
 # Every ROUTINE compression status line lives here: suppressed on chat platforms
@@ -158,7 +170,7 @@ CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE = (
 
 # Formatted from the same constants the emission sites use, so noise-filter tests exercise the ACTUAL wording.
 ROUTINE_COMPRESSION_STATUS_SAMPLES = (
-    COMPACTION_STATUS, COMPACTION_HEARTBEAT_STATUS, COMPACTION_DONE_STATUS,
+    COMPACTION_STATUS, COMPACTION_HEARTBEAT_STATUS, COMPACTION_DONE_STATUS, COMPACTION_ABORTED_STATUS,
     PRE_API_COMPRESSION_STATUS_TEMPLATE.format(tokens=123456),
     PREFLIGHT_COMPRESSION_STATUS_TEMPLATE.format(tokens=120000, threshold=100000),
     IDLE_COMPACTION_STATUS_TEMPLATE.format(idle_seconds=3600, tokens=120000),
@@ -2546,6 +2558,64 @@ def _try_acquire_durable_lock(lease: _CompressionLease, try_acquire: Any, commit
         return False
 
 
+def _warn_lock_contention_once(agent: Any, session_id: Optional[str]) -> None:
+    """Surface the concurrent-compression skip once per session, quietly for auto loops."""
+    sid = session_id or ""
+    if getattr(agent, "_last_compression_lock_warning_sid", None) == sid:
+        return
+    agent._last_compression_lock_warning_sid = sid
+    with contextlib.suppress(Exception):
+        agent._emit_warning(
+            "⚠ Skipping concurrent compression — another path is already compressing this session. Will retry "
+            "after it finishes."
+        )
+
+
+def _peer_compression_lock_holder(agent: Any) -> Any:
+    """Holder string when another path currently owns this session's durable compression lock.
+    Type-pinned (true/str) so test doubles cannot fabricate contention; lookup errors return None
+    and fall through to the normal lock acquisition path (which fails closed)."""
+    sid = getattr(agent, "session_id", None)
+    if not sid:
+        return None
+    try:
+        from agent.agent_init_session import agent_interface
+        store = agent_interface(agent)
+        if store is not None:
+            holder = store.coordination.get_compression_lock_holder(session_id=sid)
+        else:
+            lock_db = getattr(agent, "_session_db", None)
+            getter = getattr(lock_db, "get_compression_lock_holder", None)
+            if not callable(getter):
+                return None
+            holder = getter(sid)
+    except Exception:
+        return None
+    if isinstance(holder, str):
+        return holder or None
+    return True if holder is True else None
+
+
+def _skip_if_peer_holds_compression_lock(agent: Any, system_message: str) -> Optional[str]:
+    """Avoid an attempt (and its start announcement) when another path already compresses this session.
+    A long background compaction must not make every foreground preflight/post-tool gate re-announce
+    the lifecycle and burn a lock_contended attempt. Returns the unchanged prompt when skipped."""
+    holder = _peer_compression_lock_holder(agent)
+    if holder is None:
+        return None
+    sid = getattr(agent, "session_id", None) or ""
+    logger.info(
+        "compression skipped: another path holds the lock for session=%s (holder=%s) — no attempt started",
+        sid or "none", holder,
+    )
+    agent._compression_skipped_due_to_lock = holder
+    agent._last_compression_attempt_recorded = True
+    agent._last_compression_attempt_in_place = None
+    agent._compression_blocked_transient = None
+    _warn_lock_contention_once(agent, sid)
+    return _existing_system_prompt(agent, system_message)
+
+
 def _sit_out_lock_contention(
     agent: Any, lease: _CompressionLease, lifecycle: CompactionLifecycle, system_message: str,
     approx_tokens: Optional[int], attempt: _Attempt,
@@ -2564,13 +2634,7 @@ def _sit_out_lock_contention(
     # /compress can show a clear status instead of "No changes".
     agent._compression_skipped_due_to_lock = existing or True
     # Surface to the user once — quiet for downstream auto-compress loops
-    if getattr(agent, "_last_compression_lock_warning_sid", None) != lease.sid:
-        agent._last_compression_lock_warning_sid = lease.sid
-        with contextlib.suppress(Exception):
-            agent._emit_warning(
-                "⚠ Skipping concurrent compression — another path is already compressing this session. Will retry "
-                "after it finishes."
-            )
+    _warn_lock_contention_once(agent, lease.sid)
     # The record comes from this attempt's seed: the compressor's telemetry belongs to the lock holder when both
     # share a compressor, so writing it here would erase the running attempt's record.
     return _abort_lease(agent, lifecycle, system_message, attempt, "lock_contended", _existing_system_prompt(
@@ -3815,9 +3879,11 @@ def _refresh_main_credential(agent: Any) -> None:
 
 def _announce_compression_start(
     agent: Any, *, message_count: int, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool,
-    deferred: bool,
+    deferred: bool, lifecycle: Optional[CompactionLifecycle] = None,
 ) -> CompactionLifecycle:
-    """Log the attempt, emit the (engine-customisable) compacting status, return the lifecycle."""
+    """Log the attempt, emit the (engine-customisable) compacting status, return the lifecycle.
+    Called only after the durable lease and admission checks passed, so a contended/stale
+    attempt never announces a start (and needs no terminal edge)."""
     logger.info(
         "context compression started: session=%s messages=%d tokens=~%s model=%s focus=%r", agent.session_id or "none",
         message_count, f"{approx_tokens:,}" if approx_tokens else "unknown", agent.model, focus_topic,
@@ -3830,7 +3896,13 @@ def _announce_compression_start(
         )
     if status:
         agent._emit_status(status)
-    return CompactionLifecycle(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
+    if lifecycle is None:
+        lifecycle = CompactionLifecycle(
+            agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent),
+            emit_aborted=lambda: _emit_compaction_terminal(agent, committed=False))
+    else:
+        lifecycle.status_emitted = bool(status)
+    return lifecycle
 
 
 def compress_context(
@@ -3869,6 +3941,13 @@ def compress_context(
     overflow_reason: The error classifier's reason for the provider rejection an ``"overflow"`` attempt
     recovers from (``"context_overflow"``, ``"payload_too_large"``, ``"long_context_tier"``). Telemetry only.
     """
+    # Never start an attempt while another path owns the durable compression lock:
+    # avoids repeated start announcements and lock_contended telemetry from every
+    # foreground preflight/post-tool gate during a long background compaction.
+    _peer_prompt = _skip_if_peer_holds_compression_lock(agent, system_message)
+    if _peer_prompt is not None:
+        return messages, _peer_prompt
+
     attempt = _begin_compression_attempt(
         agent, force=force, defer_notification=defer_context_engine_notification, trigger=trigger,
         approx_tokens=approx_tokens, overflow_reason=overflow_reason,
@@ -3903,24 +3982,12 @@ def compress_context(
     # In-place keeps the SAME session_id (no rotation/child/renumber/re-sync). A
     # missing attribute must default True, not rotation, which can wedge sessions.
     in_place = bool(getattr(agent, "compression_in_place", True))
-    # Announce BEFORE the lazy feasibility probe: its live catalog / provider lookups are
-    # network-bound (connect timeouts stack up through proxies), and until this status lands
-    # the Desktop working row is a bare spinner with no "Summarizing thread" label (#111294).
-    lifecycle = _announce_compression_start(
-        agent, message_count=_pre_msg_count, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force,
-        deferred=defer_context_engine_notification,
-    )
-    # After the announce: an expired token's refresh is a blocking network call. Before the probe and summary call.
-    _refresh_main_credential(agent)
-    # Lazy feasibility probe (~400ms cold) on first attempt, not __init__; it sets
-    # _compression_warning so status replay still surfaces the warning. Marked checked
-    # only after the probe completes (transient failures are swallowed inside). A hard
-    # rejection propagates; retire the announced phase first so the client is not left compacting.
-    try:
-        lazy_compression_feasibility_check(agent)
-    except Exception:
-        lifecycle.complete(force_terminal=True)
-        raise
+    # The lifecycle stays unannounced until the lease and admission checks pass.
+    # A contender or stale snapshot therefore announces nothing and emits no
+    # terminal success edge; only a started attempt closes with a terminal edge.
+    lifecycle = CompactionLifecycle(agent, False, deferred=defer_context_engine_notification,
+                                    emit_done=lambda: _emit_compaction_done(agent),
+                                    emit_aborted=lambda: _emit_compaction_terminal(agent, committed=False))
     lease, _abort_prompt = _acquire_compression_lease(
         agent, commit_fence=commit_fence, lifecycle=lifecycle, system_message=system_message,
         approx_tokens=approx_tokens, attempt=attempt,
@@ -3972,8 +4039,37 @@ def compress_context(
         _emit_blocked_attempt_telemetry(agent, attempt.started_at, approx_tokens, attempt.seed, block_reason)
         return messages, _existing_system_prompt(agent, system_message)
 
+    # Announce BEFORE the lazy feasibility probe: its live catalog / provider lookups are
+    # network-bound (connect timeouts stack up through proxies), and until this status lands
+    # the Desktop working row is a bare spinner with no "Summarizing thread" label (#111294).
+    # By this point the lease + admission checks passed, so contended/stale attempts stay silent.
+    lifecycle = _announce_compression_start(
+        agent, message_count=_pre_msg_count, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force,
+        deferred=defer_context_engine_notification, lifecycle=lifecycle,
+    )
+    # After the announce: an expired token's refresh is a blocking network call. Before the probe and summary call.
+    try:
+        _refresh_main_credential(agent)
+        # Lazy feasibility probe (~400ms cold) on first attempt, not __init__; it sets
+        # _compression_warning so status replay still surfaces the warning. Marked checked
+        # only after the probe completes (transient failures are swallowed inside). A hard
+        # rejection propagates after retiring the announced phase and lease.
+        lazy_compression_feasibility_check(agent)
+    except BaseException:
+        lease.release()
+        raise
+
+    # Interrupts/redirects must not tear a summary in half. Use the explicit stop
+    # Event (message fields race) + fence timeout so pool slots free promptly.
+    # Explicit stop surfaces set a separate Event atomically; never infer cause from the racy message
+    # fields. A host timeout also cancels the attempt's commit fence. Feed BOTH into the protected
+    # auxiliary-call seam so the compression owner unwinds promptly while an isolated provider stream
+    # finishes or closes in its daemon worker. Otherwise four timed-out streams retain all four shared
+    # compression-pool slots until the auxiliary stream's longer absolute ceiling expires. See #23975.
     # Stop and timeout must cancel the commit fence and free the pool slot even if the provider
     # stream outlives this call (#23975). Use the explicit event, not racy message fields.
+    # Interrupts/redirects must not tear a summary in half. Use the explicit stop
+    # Event (message fields race) + fence timeout so pool slots free promptly.
     _hard_cancel_event = getattr(agent, "_hard_interrupt_requested", None)
     # From here the returned list may be an adopted longer one: every exit but the commit's left the chat as it was.
     agent._last_compression_outcome = CompressionOutcome("unchanged")
@@ -4106,6 +4202,7 @@ def compress_context(
 
 
 __all__ = [
+    "COMPACTION_ABORTED_STATUS",
     "COMPACTION_DONE_STATUS",
     "COMPACTION_HEARTBEAT_STATUS",
     "COMPACTION_STATUS",
