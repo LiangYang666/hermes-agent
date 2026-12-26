@@ -140,6 +140,10 @@ def _publish_completion(authority, live, ref, row, settled, response, captured, 
         # line, Desktop toast), so a turn the owner's stop cut short says why (#134889 F1).
         complete['warning'] = notice
     live.event_stream.publish(ref.session_id, complete)
+    # Same lock, right after the turn's own frame: a task this turn left running is news the viewer
+    # can only learn here (it has no access to the registry).
+    from gateway.session_background import publish_snapshot
+    publish_snapshot(live, ref.session_id)
 
 
 RESTART_INTERRUPT_NOTICE = ('Gateway restarting: this turn was interrupted and will not be run again. '
@@ -233,11 +237,48 @@ _SETTLE_RETRY_DELAYS_S = (0.5, 2.0)
 # a freed disk lets the FIFO move on, without spinning a core or flooding the log for hours.
 _FULL_DISK_RETRY_S = 2.0
 _FULL_DISK_RETRY_MAX_S = 30.0
+# A settlement write can block for tens of seconds behind a contended or multi-GB state.db. The
+# agent has already flushed its reply and the reader waits on ``message.complete``, not on the
+# outcome row: publish the turn's end from the prepared result after this long and let the exact
+# settlement keep running behind it (``live.shown`` serves receipts until the commit lands).
+_SETTLEMENT_EARLY_FRAME_S = 2.0
 
 
 def _next_disk_full_wait(wait: float) -> float:
     """The wait after another disk-full failure: double, never below the first wait, capped at 30 s."""
     return min(max(wait * 2, _FULL_DISK_RETRY_S), _FULL_DISK_RETRY_MAX_S)
+
+
+def _show_completion_before_commit(authority, live, ref, row, response, outcome, captured, settlement,
+                                   *, unsaved=None):
+    """Publish a turn's terminal frame from its prepared result while the settlement write is still
+    running, keeping readers consistent until the commit lands.
+
+    ``live.shown`` answers receipt and pending readers with this outcome and stored result until
+    ``commit_and_publish`` commits and clears it; the commit then skips a second publication, so the
+    turn's end is shown exactly once. Called on the owner loop. Never publishes when the settlement
+    already committed (the worker can beat the timer), and a crashed owner leaves the ordinary
+    started admission of an in-flight settlement — its reply rows are already in the transcript.
+    """
+    prepared = settlement.get('prepared')
+    if prepared is None:
+        from gateway.session_results import prepare_result
+        prepared = settlement['prepared'] = prepare_result(row, response, outcome, captured)
+    shown_outcome, stored = prepared
+    with live.event_stream.lock:
+        if settlement.get('shown') or 'settled' in settlement:
+            return False
+        shown = {**stored, 'result': {**stored['result']}}
+        if unsaved:
+            shown['result']['storage_warning'] = unsaved
+        _publish_completion(authority, live, ref, row, {'outcome': shown_outcome}, response,
+                            captured, unsaved=unsaved)
+        settlement['shown'] = True
+        for member in (row, *row.get('batch_rows', ())):
+            live.shown[member['admission_id']] = ({**member, 'status': 'terminal', 'outcome': shown_outcome}, shown)
+    if authority.sessions.get(ref.session_id) is live:
+        authority._publish_pending(ref)  # attached viewers stop listing it as running
+    return True
 
 
 def _attempt(authority, live, ref, row, response, outcome, captured, settlement):
@@ -246,18 +287,38 @@ def _attempt(authority, live, ref, row, response, outcome, captured, settlement)
         commit_and_publish, authority, live, ref, row, response, outcome, captured, settlement)))
 
 
+async def _attempt_with_early_frame(authority, live, ref, row, response, outcome, captured, settlement):
+    """Await one settlement attempt; if it takes longer than a viewer should wait, end the turn on
+    its stream first. The write keeps running to completion — nothing is cancelled or duplicated."""
+    attempt = asyncio.ensure_future(_attempt(authority, live, ref, row, response, outcome, captured, settlement))
+    if settlement.get('shown'):
+        return await attempt
+    done, _ = await asyncio.wait({attempt}, timeout=_SETTLEMENT_EARLY_FRAME_S)
+    if not done:
+        _show_completion_before_commit(authority, live, ref, row, response, outcome, captured, settlement)
+    return await attempt
+
+
 async def settle_with_retry(authority, live, ref, row, response, outcome, captured, settlement):
     """Commit the captured result, retrying a transient storage failure a bounded number of times.
 
     One locked or full write must not turn a finished answer into an ``unknown`` turn whose result
     lives only in memory. Retrying is exact: a write that committed before reporting failure is
     read back by ``finish_result``, and a failure after the commit (``settled`` set) never retries.
-    A fence refusal (``AuthorityRefusal``) is not transient and is raised at once."""
+    A fence refusal (``AuthorityRefusal``) is not transient and is raised at once.
+    A slow write shows the turn's end to its viewers after ``_SETTLEMENT_EARLY_FRAME_S``; once that
+    happened, any later storage error waits for the exact settlement instead of the unknown fence.
+    """
     for delay in (*_SETTLE_RETRY_DELAYS_S, None):
         try:
-            return await _attempt(authority, live, ref, row, response, outcome, captured, settlement)
+            return await _attempt_with_early_frame(
+                authority, live, ref, row, response, outcome, captured, settlement)
         except (OSError, *STORE_FAILURES) as exc:
-            if 'settled' in settlement or (delay is None and not is_disk_full_error(exc)):
+            if 'settled' in settlement:
+                raise
+            if settlement.get('shown'):
+                break
+            if delay is None and not is_disk_full_error(exc):
                 raise
             if delay is None:
                 break
@@ -299,24 +360,24 @@ async def _settle_when_space_returns(authority, live, ref, row, response, outcom
     the turn from its receipt: ``live.shown`` answers receipt and pending readers with the outcome and
     the stored-to-be result until the commit lands, so it never waits on a frame that is not coming
     and its exit code still reads the result (``completed: False`` of a ``--max-turns`` stop)."""
-    logger.warning('Admission %s: the disk is full; its reply is shown unsaved and settlement retries '
-                   'with backoff up to %.0fs until space is freed', row['admission_id'], _FULL_DISK_RETRY_MAX_S)
-    shown_outcome, stored = settlement['prepared']
-    notice = full_disk_notice(authority, captured)
-    # The receipt's result carries it too: a viewer that recovers the turn from its receipt prints
-    # what its peers read on the frame. The stored result keeps it only for a reply that is lost
-    # for good; "will record the rest" is stale once the settlement lands.
-    shown = {**stored, 'result': {**stored['result'], 'storage_warning': notice}}
-    if not _reply_row_committed(captured):
-        stored['result']['storage_warning'] = notice
-    with live.event_stream.lock:
-        _publish_completion(authority, live, ref, row, {'outcome': shown_outcome}, response,
-                            captured, unsaved=notice)
-        settlement['shown'] = True
-        for member in (row, *row.get('batch_rows', ())):
-            live.shown[member['admission_id']] = ({**member, 'status': 'terminal', 'outcome': shown_outcome}, shown)
-    if authority.sessions.get(ref.session_id) is live:
-        authority._publish_pending(ref)  # attached viewers stop listing it as running
+    if settlement.get('shown'):
+        # A slow write already ended the turn for its viewers; keep waiting for the exact commit
+        # (any storage error now, a held writer or a full disk) instead of the unknown fence.
+        logger.warning('Admission %s: settlement still pending after its end was shown; retrying '
+                       'with backoff up to %.0fs until the exact write commits',
+                       row['admission_id'], _FULL_DISK_RETRY_MAX_S)
+    else:
+        logger.warning('Admission %s: the disk is full; its reply is shown unsaved and settlement retries '
+                       'with backoff up to %.0fs until space is freed', row['admission_id'], _FULL_DISK_RETRY_MAX_S)
+        shown_outcome, stored = settlement['prepared']
+        notice = full_disk_notice(authority, captured)
+        # The receipt's result carries it too: a viewer that recovers the turn from its receipt prints
+        # what its peers read on the frame. The stored result keeps it only for a reply that is lost
+        # for good; "will record the rest" is stale once the settlement lands.
+        if not _reply_row_committed(captured):
+            stored['result']['storage_warning'] = notice
+        _show_completion_before_commit(authority, live, ref, row, response, outcome, captured,
+                                       settlement, unsaved=notice)
     # Its viewers were shown this end: any storage error now (a held writer, the disk still full)
     # waits for the exact settlement, never the unknown fence, which would revoke that end.
     wait = _FULL_DISK_RETRY_S
