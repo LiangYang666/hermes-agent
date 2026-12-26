@@ -19,14 +19,19 @@ async def test_cancel_uses_observed_generation_and_mutations_fail_explicitly(tmp
 
     agent._gateway = RPC()
     agent._snapshots["shared"] = {"execution_generation": 4, "revision": 7}
-    # No ACP prompt in flight: another surface's running turn is not ours to interrupt.
+    # No ACP prompt in flight still means the operator's stop has to reach the session's running turn
+    # (#108). It is one attempt at the generation we could see: a generation this authority no longer
+    # holds is what the operator wanted anyway, so `stale_generation` is silence rather than an error.
     await agent.cancel("shared")
-    assert calls == []
-    # Our own queued admission is cancelled by identity; a stale answer propagates verbatim.
+    assert [method for method, _ in calls] == ["session.interrupt"]
+    assert calls[0][1] == {"session_id": "shared", "execution_generation": 4}
+    calls.clear()
+    # Our own queued admission is cancelled by identity; a stale answer propagates verbatim
+    # (the receipt lookup is the next call, which this authority also refuses).
     agent._admissions["shared"] = "adm-1"
     with pytest.raises(GatewayClientError, match="stale_generation"):
         await agent.cancel("shared")
-    assert calls[0] == ("prompt.cancel", {"session_id": "shared", "admission_ids": ["adm-1"]})
+    assert calls == [("prompt.receipt", {"session_id": "shared", "admission_id": "adm-1"})]
     calls.clear()
     # Model changes are prepared canonical mutations: a stale authority answer propagates
     # verbatim instead of being retried through any alternate writer.

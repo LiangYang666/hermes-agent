@@ -185,6 +185,76 @@ def native_compaction_context_management(agent: Any, *, is_codex_backend: bool, 
     return [{"type": "compaction", "compact_threshold": threshold}]
 
 
+# Headroom kept on top of the provider's output reservation when deciding whether the next
+# request is safe to send and let the server compact it (#168): tokenizer drift, tool/schema
+# framing and rough-estimate error. Conservative on purpose — a request that might overflow
+# falls back to the local summary instead of paying a provider 400 / reactive emergency pass.
+NATIVE_SAFE_SEND_HEADROOM_TOKENS = 4_096
+
+
+def native_compaction_safe_for_next_request(
+    agent: Any, *, request_tokens: Any = None, messages: Any = None, system_prompt: str = "",
+    tools: Any = None,
+) -> bool:
+    """True when the NEXT request is native-compaction eligible and provably safe to send.
+
+    A request over the local trigger is handed to server-side compaction only when:
+    1. ``native_compaction_context_management`` returns a payload for this route (capability,
+       policy, checkpoint gate and model all agree — non-Responses routes are untouched);
+    2. the next request estimate reaches the resolved native threshold (otherwise the server
+       would compact nothing and the local summary is the only compaction that happens);
+    3. estimate + output reservation (``max_tokens``) + ``NATIVE_SAFE_SEND_HEADROOM_TOKENS``
+       still fits the model window. Any unknown figure fails closed to the local fallback.
+    """
+    try:
+        # Only the Responses wire ever carries ``context_management``: other transports
+        # (chat_completions, anthropic, local) must keep the local compressor decision.
+        if getattr(agent, "api_mode", None) != "codex_responses":
+            return False
+        from agent.codex_responses_adapter import (
+            classify_responses_route, estimate_native_responses_preflight_tokens,
+        )
+        route = classify_responses_route(agent)
+        if not native_compaction_context_management(
+            agent, is_codex_backend=route.is_codex_backend,
+            is_xai_responses=route.is_xai_responses, endpoint=route.endpoint,
+        ):
+            return False
+        compressor = getattr(agent, "context_compressor", None)
+        window = _positive_int(getattr(compressor, "context_length", None))
+        if window is None:
+            return False
+        estimates: list[int] = []
+        req = _positive_int(request_tokens)
+        if req is not None:
+            estimates.append(req)
+        if messages is not None:
+            est = estimate_native_responses_preflight_tokens(
+                agent, messages, system_prompt=system_prompt or "",
+                tools=tools if tools is not None else getattr(agent, "tools", None),
+            )
+            est = _positive_int(est)
+            if est is not None:
+                estimates.append(est)
+        if not estimates:
+            return False
+        estimate = max(estimates)
+        threshold = resolve_compact_threshold(
+            getattr(agent, "codex_responses_compact_threshold", None),
+            getattr(compressor, "threshold_tokens", None),
+        )
+        if estimate < threshold:
+            return False
+        reserve = max(
+            _positive_int(getattr(compressor, "max_tokens", None)) or 0,
+            _positive_int(getattr(agent, "max_tokens", None)) or 0,
+        )
+        return estimate + reserve + NATIVE_SAFE_SEND_HEADROOM_TOKENS <= window
+    except Exception:
+        logger.debug("native compaction safety check failed closed to local summarization", exc_info=True)
+        return False
+
+
 # Retention budgets for plaintext user messages / local summaries carried across a native
 # compaction boundary (mirrors Codex CLI's RETAINED_MESSAGE_TOKEN_BUDGET).
 RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000

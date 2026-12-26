@@ -11,7 +11,8 @@ from persistence import (
     CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
 )
 from persistence.conversation.messages import (
-    AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompressionCooldown, ConversationMessage,
+    AnchoredView, AnchoredWindow, BatchAppendProgress, BatchAppendResult, CompactionResult, CompactionSummaryMarker,
+    CompressionCooldown, ConversationMessage,
     ConversationPeer, ConversationRequest, ConversationRevision, CooldownSnapshot, DelegationDelivery,
     HeldCoverage, HeldMessage, MarkerPurgeReport, MessageRecord, MessageStorageState, NewMessage, PagedMessage, PromptPage,
     PrUrlHit, PrunedRowChange, PruneRewriteResult, Reaction, ReadCheck, ReplaceMode, ReplaceResult, ResumeConversations,
@@ -38,8 +39,10 @@ from ._store.messages import (
     _append_messages_in_transaction, _check_transcript_write_guards, _ensure_display_order, _execute_transcript_write,
     _needs_tail_seed, _row_to_message_dict, append_message, append_messages_batch, archive_and_compact, assert_resume_safe,
     clear_messages, conversation_revision, deactivate_message, deactivate_messages_by_display_kind, display_message_count,
-    find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
-    get_messages_around, get_messages_as_conversation, resume_projections, gateway_input_owner_row, has_gateway_input_owner,
+    find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_latest_active_summary,
+    get_message_role, get_messages,
+    get_messages_around, get_messages_as_conversation, get_resume_conversations, resume_projections,
+    gateway_input_owner_row, has_gateway_input_owner,
     has_platform_message_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
@@ -615,6 +618,15 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             last = get_active_message_watermark(holder, session_id)
         return Watermark(MessageId(last) if last else None)
+
+    def latest_active_summary(self, session_id: SessionId) -> Optional[CompactionSummaryMarker]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            found = get_latest_active_summary(holder, session_id)
+        if found is None:
+            return None
+        row_id, uid = found
+        return CompactionSummaryMarker(row_id=MessageId(row_id), message_uid=uid)
 
     def count_all(self) -> int:
         holder = self._store.holder()

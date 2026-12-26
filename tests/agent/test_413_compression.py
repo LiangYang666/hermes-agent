@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 
 from agent.context_compressor import SUMMARY_PREFIX, _DB_PERSISTED_MARKER
-from agent.conversation_compression import COMPACTION_DONE_STATUS, COMPACTION_STATUS
+from agent.conversation_compression import COMPACTION_ABORTED_STATUS, COMPACTION_DONE_STATUS, COMPACTION_STATUS
 from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 import run_agent
@@ -526,7 +526,8 @@ class TestPreflightCompression:
         assert events[-1] == ("compacted", COMPACTION_DONE_STATUS)
         assert agent._compression_feasibility_checked is True
 
-        # Hard rejection (aux window below minimum) propagates AND retires the announced phase.
+        # Hard rejection (aux window below minimum) propagates AND retires the announced phase
+        # with the non-success terminal wording — never the success text.
         agent._compression_feasibility_checked = False
         events.clear()
         with (
@@ -534,10 +535,10 @@ class TestPreflightCompression:
             pytest.raises(ValueError),
         ):
             agent._compress_context([{"role": "user", "content": "hello"}], "system prompt", approx_tokens=1234)
-        assert events == [("lifecycle", COMPACTION_STATUS), ("compacted", COMPACTION_DONE_STATUS)]
+        assert events == [("lifecycle", COMPACTION_STATUS), ("compacted", COMPACTION_ABORTED_STATUS)]
 
     def test_compress_context_emits_one_terminal_status_when_lock_is_unavailable(self, agent):
-        """A rejected lock must retire the started desktop compaction phase."""
+        """A rejected lock starts nothing: no lifecycle start, no terminal edge, no success text."""
         agent.compression_enabled = False
         agent.session_id = "session-with-contended-lock"
         agent._session_db = SimpleNamespace(
@@ -552,11 +553,13 @@ class TestPreflightCompression:
 
         assert compressed is messages
         assert prompt == "You are helpful."
-        assert [event for event, _ in events] == ["lifecycle", "warn", "compacted"]
-        assert events[-1] == ("compacted", COMPACTION_DONE_STATUS)
+        # One warning surfaces the contention; no compacting lifecycle is announced because
+        # the attempt never owned the lease, and no success edge is emitted.
+        assert [event for event, _ in events] == ["warn"]
+        assert all("compaction complete" not in text for _, text in events)
 
     def test_compress_context_does_not_emit_completion_after_an_abort(self, agent):
-        """An aborted summary must not claim that compaction completed."""
+        """An aborted summary closes the started phase with non-success wording, not a success claim."""
         agent.compression_enabled = False
         events = []
         agent.status_callback = lambda event, message: events.append((event, message))
@@ -572,7 +575,8 @@ class TestPreflightCompression:
 
         assert compressed is messages
         assert prompt == "You are helpful."
-        assert [event for event, _ in events] == ["lifecycle", "warn"]
+        assert [event for event, _ in events] == ["lifecycle", "warn", "compacted"]
+        assert events[-1] == ("compacted", COMPACTION_ABORTED_STATUS)
         assert ("compacted", COMPACTION_DONE_STATUS) not in events
 
     def test_compression_reuses_cached_prompt_when_memory_snapshot_is_unchanged(self, agent):

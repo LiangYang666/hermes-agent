@@ -351,9 +351,55 @@ def _config_str_list(raw) -> list[str]:
     return [e for e in (str(entry).strip() for entry in raw) if e]
 
 
+def _env_external_skills_dirs() -> list[Path]:
+    """``HERMES_EXTERNAL_SKILLS_DIRS`` — the PER-PROCESS half of `skills.external_dirs`.
+
+    Why an env var and not another config key: config.yaml is per HOME, so a host that spawns one
+    Hermes process per task (an ACP cockpit, a container, CI) can only point at extra skill roots by
+    writing into someone else's home — the very directory every other Hermes on the machine reads.
+    The environment IS per process, so this is the only channel that scopes a skill to one run
+    without touching config: `HERMES_EXTERNAL_SKILLS_DIRS=/pkg/skills hermes acp`.
+
+    Format: ``os.pathsep``-separated, ``~``/``${VAR}`` expanded, relative entries resolved against
+    HERMES_HOME. Same tier as the config list (TIER_EXTERNAL) and the same two rules: missing dirs
+    are skipped (an uninstalled package must not break discovery) and the local profile dir is
+    dropped, because the local tier already outranks external.
+    """
+    raw = os.environ.get("HERMES_EXTERNAL_SKILLS_DIRS") or ""
+    entries = [e.strip() for e in raw.split(os.pathsep) if e.strip()]
+    if not entries:
+        return []
+    local_skills = get_skills_dir().resolve()
+    out: list[Path] = []
+    for entry in entries:
+        try:
+            p = _home_relative(_expand_path(entry)).resolve()
+        except OSError:
+            continue
+        if p == local_skills or p in out:
+            continue
+        if p.is_dir():
+            out.append(p)
+        else:
+            logger.debug("HERMES_EXTERNAL_SKILLS_DIRS entry is not a directory, skipping: %s", p)
+    return out
+
+
 def get_external_skills_dirs() -> list[Path]:
     """Validated, deduplicated ``skills.external_dirs`` (existing dirs only). Entries
-    are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped."""
+    are ``~``/``${VAR}`` expanded, relative to HERMES_HOME; the local skills dir is skipped.
+    ``HERMES_EXTERNAL_SKILLS_DIRS`` is appended on top of the config list (see
+    :func:`_env_external_skills_dirs`) — it is not cached, because the environment cannot change
+    under a running process while config.yaml can."""
+    dirs = _config_external_skills_dirs()
+    for p in _env_external_skills_dirs():
+        if p not in dirs:
+            dirs.append(p)
+    return dirs
+
+
+def _config_external_skills_dirs() -> list[Path]:
+    """The ``skills.external_dirs`` half, cached by config identity (the env half is not)."""
     from hermes_cli.config_backend import config_exists
     config_path = get_config_path()
     if not config_exists(config_path):
@@ -624,6 +670,108 @@ def get_untrusted_project_skills_root() -> Optional[tuple[Path, int]]:
         except OSError:
             continue
     return (root, count) if root is not None and count else None
+
+
+def project_skills_state(root: Path) -> tuple[bool, int]:
+    """``(trusted, skill_count)`` for *root* — the pair every surface must report identically.
+
+    Deliberately root-explicit: a multi-session host (ACP, gateway) resolves the project from the
+    SESSION's cwd, not from the process cwd, so this takes the root instead of re-deriving it from a
+    context-local that the caller may not have set.
+    """
+    count = 0
+    for d in _candidate_project_skills_dirs(root):
+        try:
+            count += sum(1 for _ in iter_skill_index_files(d, "SKILL.md"))
+        except OSError:
+            continue
+    return (is_project_root_trusted(root), count)
+
+
+def _project_root_key(p) -> str:
+    try:
+        return str(Path(p).expanduser().resolve())
+    except OSError:
+        return str(p)
+
+
+def _as_key_list(value) -> list[str]:
+    entries = value or []
+    if not isinstance(entries, list):
+        entries = [entries]
+    return [_project_root_key(e) for e in entries]
+
+
+def is_project_root_ignored(root: Path) -> bool:
+    """True when the operator already answered "not now" for this repo root."""
+    return _project_root_key(root) in _as_key_list(_skills_cfg_get("project_skills_ignored"))
+
+
+def apply_project_root_decision(skills_cfg: dict, root: Path, pick: str) -> bool:
+    """Apply ``ask`` / ``trusted`` / ``ignore`` for *root* to a raw ``skills:`` mapping.
+
+    The pure half of the decision, so every writer (the CLI's load/save pair, the gateway's atomic
+    profile replace) lands the SAME bytes: the two lists are opposite answers to one question, and a
+    root holding both would make the prompt and the loader disagree. Returns True when it changed.
+    """
+    pick = str(pick or "").strip().lower()
+    if pick not in {"ask", "trusted", "ignore"}:
+        raise ValueError(f"unknown project_skills value {pick!r}; use ask / trusted / ignore")
+    key = _project_root_key(root)
+    trusted = skills_cfg.get("trusted_project_dirs") or []
+    ignored = skills_cfg.get("project_skills_ignored") or []
+    trusted_keys, ignored_keys = _as_key_list(trusted), _as_key_list(ignored)
+    want_trusted = pick == "trusted"
+    want_ignored = pick == "ignore"
+    changed = False
+    if want_trusted and key not in trusted_keys:
+        trusted_keys.append(key)
+        changed = True
+    if not want_trusted and key in trusted_keys:
+        trusted_keys = [k for k in trusted_keys if k != key]
+        changed = True
+    if want_ignored and key not in ignored_keys:
+        ignored_keys.append(key)
+        changed = True
+    if not want_ignored and key in ignored_keys:
+        ignored_keys = [k for k in ignored_keys if k != key]
+        changed = True
+    if changed:
+        skills_cfg["trusted_project_dirs"] = trusted_keys
+        skills_cfg["project_skills_ignored"] = ignored_keys
+    return changed
+
+
+def _write_skills_config(mutate) -> bool:
+    """Load config.yaml, let *mutate* edit its ``skills:`` mapping, save when it changed.
+
+    Deferred CLI import (this module is intentionally import-light): the writer must be the CLI's
+    own loader/writer — it owns the backup + atomic replace — so `hermes skills trust` and a
+    cockpit click cannot disagree about what lands on disk.
+    """
+    from hermes_cli.config import load_config, save_config
+
+    config = load_config()
+    skills_cfg = config.get("skills")
+    if not isinstance(skills_cfg, dict):
+        skills_cfg = {}
+        config["skills"] = skills_cfg
+    if not mutate(skills_cfg):
+        return False
+    save_config(config)
+    return True
+
+
+def set_project_root_trust(root: Path, trusted: bool) -> bool:
+    """Add/remove *root* in ``skills.trusted_project_dirs``. True when config.yaml changed."""
+    return _write_skills_config(
+        lambda cfg: apply_project_root_decision(cfg, root, "trusted" if trusted else "ask"))
+
+
+def set_project_root_ignored(root: Path, ignored: bool) -> bool:
+    """Record/clear a lasting "not now" for *root* (and untrust it when set)."""
+    return _write_skills_config(
+        lambda cfg: apply_project_root_decision(cfg, root, "ignore" if ignored else "ask"))
 
 
 # Scan-time injection defense: trust is a repo-level decision made once, but a

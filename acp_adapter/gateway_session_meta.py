@@ -69,6 +69,13 @@ def session_modes(info: dict | None = None) -> SessionModeState:
 
 REASONING_CONFIG_ID = "reasoning_effort"
 SERVICE_TIER_CONFIG_ID = "service_tier"
+CONTEXT_BUDGET_CONFIG_ID = "context_budget"
+# The presets a cockpit shows; anything else is still accepted (the operator may type a number), so
+# the list is a shortcut, not a closed set.
+CONTEXT_BUDGET_PRESETS = (262_144, 524_288, 786_432, 1_048_576)
+# Project-local skills' trust decision (``skills.trusted_project_dirs``): the setter of the notice
+# ``gateway_server`` pushes. Repo-scoped, so the value round-trips through the gateway.
+PROJECT_SKILLS_CONFIG_ID = "project_skills"
 SERVICE_TIER_LABELS = {"normal": "Normal", "fast": "Fast", "auto": "Auto", "cold": "Cold", "ultrafast": "Ultrafast"}
 
 
@@ -91,14 +98,86 @@ def config_options(models: SessionModelState | None, info: dict, mode_id: str) -
                               [(m.model_id, m.name) for m in models.available_models]))
     # ``session.info`` reports the level in force, never ``default`` (a reset session reads the profile's), so
     # ``default`` is offered only while no level is set: a pick never shows as another value than the one chosen.
-    from agent.reasoning_effort import offered_effort_levels
+    from agent.reasoning_effort import offered_effort_levels, route_offered_efforts
+    model_id = models.current_model_id if models is not None else info.get("model")
     levels = offered_effort_levels(
-        info.get("provider"), info.get("model"), info.get("base_url"), info.get("api_mode"),
+        info.get("provider"), model_id, info.get("base_url"), info.get("api_mode"),
     )
+    # The fork's route ladder (DashScope families, etc.) narrows what upstream's menu offers:
+    # keep upstream's explicit-declaration and persistent filtering, then intersect with the
+    # route's advertised ladder when the fork knows one for this (provider, model).
+    from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS
+    route_levels = route_offered_efforts(info.get("provider"), model_id)
+    if route_levels and route_levels != OPENAI_COMPAT_WIRE_EFFORTS:
+        levels = tuple(v for v in levels if v in route_levels) or route_levels
     effort = info.get("reasoning_effort") if info.get("reasoning_effort") in levels else "default"
     options.append(select(REASONING_CONFIG_ID, "Reasoning effort", "thought_level", effort,
                           [(v, v) for v in (levels if effort in levels else ("default", *levels))]))
+    # The session's context budget: a ``model.context_length`` pin frozen into THIS session's policy
+    # (gateway/session_mutation_policy.py), so a slot's cap never rewrites the profile's own pin.
+    # Advertised as a select because ACP has no number field; a value outside the presets still
+    # applies — it simply shows up as its own row (the 0.22 fork's free-form behaviour, kept).
+    budget = info.get("context_length")
+    budget_current = str(budget) if isinstance(budget, int) and budget > 0 else "auto"
+    budget_rows = [("auto", "Auto (the model's own window)")]
+    budget_rows += [(str(tokens), f"{tokens // 1024}K") for tokens in CONTEXT_BUDGET_PRESETS]
+    if budget_current != "auto" and budget_current not in {value for value, _ in budget_rows}:
+        budget_rows.append((budget_current, f"{budget_current} (custom)"))
+    options.append(select(CONTEXT_BUDGET_CONFIG_ID, "Context budget", "other", budget_current, budget_rows))
+    project = project_skills_option(info.get("cwd"))
+    if project is not None:
+        options.append(project)
     return options
+
+
+def project_skills_option(cwd) -> "SessionConfigOptionSelect | None":
+    """The trust row for the repo this SESSION runs in, or None when it ships no project skills.
+
+    Project-local skills (``<repo>/.agents/skills``, ``.hermes/skills``) used to have ONE outlet —
+    the interactive CLI banner — so every non-interactive surface silently skipped them and a
+    cockpit showing a playbook-bearing workspace looked like the skills were loaded. This is the
+    setter; ``gateway_server`` pushes the notice. Resolved from the SESSION's cwd, never the
+    process cwd (they differ for every session but the first).
+
+    The selection semantics live in the gateway (``config.set key='project_skills'``): the agent
+    runs there, so that is the process that must drop its cached skills section.
+    """
+    if not cwd:
+        return None
+    from agent.skill_utils import find_project_root, is_project_root_ignored, project_skills_state
+
+    try:
+        root = find_project_root(Path(cwd))
+        if root is None:
+            return None
+        trusted, count = project_skills_state(root)
+    except OSError:
+        return None
+    if not count:
+        return None
+    if trusted:
+        current, description = "trusted", f"{count} skill(s) from this repo are loaded."
+    elif is_project_root_ignored(root):
+        current, description = "ignore", f"{count} skill(s) in this repo stay off (you chose 'never ask')."
+    else:
+        current, description = "ask", (
+            f"{count} skill(s) in this repo are NOT loaded. A project skill is instructions the "
+            "agent will follow, so enabling one is a security decision — trust is per repo root "
+            "and persists (skills.trusted_project_dirs).")
+    return SessionConfigOptionSelect(
+        id=PROJECT_SKILLS_CONFIG_ID,
+        name="Project skills",
+        category="context",
+        type="select",
+        current_value=current,
+        description=description,
+        options=[SessionConfigSelectOption(value="ask", name="Ask me (not loaded)"),
+                 SessionConfigSelectOption(value="trusted", name=f"Trust this repo ({count} skills)"),
+                 SessionConfigSelectOption(value="ignore", name="Never ask for this repo")],
+        field_meta={"root": str(root), "skillCount": count, "scope": "repo",
+                    "note": "Same decision as `hermes skills trust <root>`: written to config.yaml "
+                            "and applied to the next turn of every session in this repo."},
+    )
 
 
 async def session_config_options(client, session_id, models, info, mode_id):
@@ -173,13 +252,31 @@ def usage_update(stats: dict) -> UsageUpdate | None:
 
 
 def turn_usage(stats) -> Usage | None:
-    """``PromptResponse.usage``: the agent's session counters, the figures main's turn result carried."""
+    """``PromptResponse.usage``: the agent's session counters, the figures main's turn result carried.
+
+    Both cache buckets are forwarded, and an unreported bucket stays ``None``. ``input_tokens`` is
+    the FULL prompt (fresh + read + write): ACP's ``Usage.input_tokens`` is what the cockpit divides
+    cached reads by for the hit rate, and the cache buckets are a SUBSET of it, not peers beside it.
+    The agent's session counters split them — ``input_tokens`` is FRESH (normalize_usage subtracts
+    read + write), ``prompt_tokens`` is the full sum — so forward ``prompt_tokens`` here. Sending the
+    fresh counter made read/fresh exceed 100% on every cache-heavy turn and pinned the cockpit's hit
+    rate at a clamped 100% (issue #71's invariant, broken by the 0.23 gateway path). Fall back to
+    ``input_tokens`` only for counters that predate the split. A zero would be a measured value
+    nobody measured.
+    """
     if not isinstance(stats, dict):
         return None
-    return Usage(input_tokens=int(stats.get("input_tokens") or 0), output_tokens=int(stats.get("output_tokens") or 0),
+    prompt_total = stats.get("prompt_tokens")
+    # Only a genuine positive int is the full prompt. A float from a version-skewed producer, or
+    # True (isinstance(True, int) is True!), must not be mistaken for a real prompt total — accept
+    # a numeric value via int() only when it is a plain int/bool-safe conversion, else fall back.
+    if isinstance(prompt_total, bool) or not isinstance(prompt_total, (int, float)) or prompt_total <= 0:
+        prompt_total = stats.get("input_tokens") or 0
+    return Usage(input_tokens=int(prompt_total), output_tokens=int(stats.get("output_tokens") or 0),
                  total_tokens=int(stats.get("total_tokens") or 0),
                  thought_tokens=stats.get("reasoning_tokens") or None,
-                 cached_read_tokens=stats.get("cache_read_tokens") or None)
+                 cached_read_tokens=stats.get("cache_read_tokens") or None,
+                 cached_write_tokens=stats.get("cache_write_tokens") or None)
 
 
 def title_update(title: str) -> SessionInfoUpdate:

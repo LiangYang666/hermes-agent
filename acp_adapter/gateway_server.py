@@ -53,6 +53,16 @@ def _slash_command(text):
     return name if name in ROUTES else None
 
 
+def _observing_session() -> bool:
+    """True when this ACP process was spawned as a BYSTANDER (a cockpit's observer, #76 D).
+
+    The cockpit sets ``AGENTUS_SESSION_ROLE=observer`` on the viewer it spawns to watch another
+    session. The role has to be resolved HERE because the owner is a different process shared by
+    every other session and never inherits it.
+    """
+    return (os.environ.get("HERMES_STUDIO_SESSION_ROLE") or os.environ.get("AGENTUS_SESSION_ROLE") or "").strip().lower() == "observer"
+
+
 def _bypass_route():
     """--safe-mode / --ignore-user-config read no profile default route, so the session freezes the
     launch's explicit one (``hermes -m <model> --provider <name> --safe-mode acp``). Both, refused at
@@ -126,6 +136,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # in-flight submissions and without leaking to later prompts.
         self._staging_tokens: dict[str, set[object]] = {}
         self._cancelled_staging: set[object] = set()
+        # 子代理的生命周期（issue #97）。上游把 `subagent.*` 只发给 gateway 自己的事件流，ACP 侧一条都不
+        # 投影 —— 于是任何 ACP 客户端（本驾驶舱、Zed…）都看不到「派出去的子代理还在跑 / 跑完了成没成」。
+        # 这里按会话维持两张表：owner 最近一帧 background.tasks 的进程行，以及本适配层自己攒出来的
+        # 子代理行。两张表合成一帧发出去，形状与 `background.tasks` 完全一致（`kind: "delegation"`），
+        # 客户端不必学第二种词汇，也就不会漏掉其中一类。
+        self._bg_rows = {}
+        self._subagents = {}
         # Admissions whose terminal reply one path (the pump's message.complete or a retry's
         # terminal receipt) is delivering right now; the other path yields to the claim.
         self._settling = set()
@@ -343,10 +360,25 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         flags = env_launch_flags()
         if flags.get("safe_mode") or flags.get("ignore_user_config"):
             flags.update(_bypass_route())
+        # A BYSTANDER viewer (a cockpit's 工作播报 observer) asks for a session that watches another one
+        # and says one sentence: it must not recall memory, self-review, or write memory for the
+        # operator. This process's env is the only place that role exists, and the owner does not
+        # inherit it, so it is frozen into THIS session's policy or not at all.
+        if _observing_session():
+            flags = {**flags, 'observer': True}
+        # A cockpit editor can ask that built-in toolsets be disabled for THIS session only (the
+        # Agentus cockpit disables `todo` so its own plan MCP tool is the one on the operator's card).
+        # It arrives under `_meta.agentus`, which the ACP router expands into this kwarg. Persist it
+        # in the session policy via the editor; other surfaces (CLI/cron/Studio) never send it.
+        cockpit = kwargs.get('hermesStudio') or kwargs.get('agentus') or {}
+        disabled = cockpit.get('disabled_toolsets') if isinstance(cockpit, dict) else None
+        editor = {"mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers or []],
+                  "edit_approval_policy": "ask"}
+        if isinstance(disabled, list) and disabled:
+            editor['disabled_toolsets'] = list(disabled)
         snapshot = await client.rpc("session.create", request_id=uuid.uuid4().hex,
             source="acp", cwd=_translate_acp_cwd(cwd),
-            editor={"mcp_servers": [s.model_dump(by_alias=True) for s in mcp_servers or []],
-                    "edit_approval_policy": "ask"}, **flags)
+            editor=editor, **flags)
         session_id = snapshot["session_id"]
         await self._adopt(session_id, snapshot, allow_open=True)
         if mcp_servers:
@@ -378,22 +410,73 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if option.id == EDIT_APPROVAL_POLICY_CONFIG_ID:
                 option.current_value = policy
         if self._conn:
-            task = asyncio.get_running_loop().create_task(self._after_attach(session_id, editor_id))
+            task = asyncio.get_running_loop().create_task(self._after_attach(session_id, editor_id, info))
             self._background.add(task)
             task.add_done_callback(self._background.discard)
         return {"models": models, "modes": modes, "field_meta": meta,
                 "config_options": options}
 
-    async def _after_attach(self, session_id, editor_id):
+    async def _after_attach(self, session_id, editor_id, info=None):
         from acp_adapter.gateway_session_meta import available_commands_update
         await asyncio.sleep(0)  # after the session reply: the editor routes updates by a known id
         try:
             await self._conn.session_update(session_id=editor_id, update=available_commands_update())
             await self._project_usage(session_id, editor_id,
                                       await (await self._client()).rpc("session.stats", session_id=session_id))
+            await self._project_tool_inventory(session_id, editor_id)
         except Exception:
             # Boundary: a detached editor or a refused read is not the attach's failure.
             logger.debug("ACP post-attach notices for %s not delivered", session_id, exc_info=True)
+        await self._notify_project_skills(session_id, editor_id, (info or {}).get("cwd"))
+
+    async def _project_tool_inventory(self, session_id, editor_id):
+        """Push the enabled tools' schemas once so a cockpit can show a tool's parameter shape on
+        click. The gateway itself cannot read the catalog (MCP/plugin tools live in the owner), so
+        the read goes through the owner's ``tools.schema`` RPC. Best-effort: a refused/large read
+        only means the preview has no schema, never a failed attach.
+        """
+        from acp_adapter.events import make_tool_inventory_update
+        try:
+            result = await (await self._client()).rpc("tools.schema", session_id=session_id)
+        except Exception:
+            # Best-effort, but loud enough to notice: a permanently failing preview should not be
+            # invisible at INFO/WARNING. Attach itself never fails because of this.
+            logger.warning("tool inventory read for %s refused; preview has no schemas", session_id, exc_info=True)
+            return
+        inventory = result if isinstance(result, dict) and isinstance(result.get("tools"), list) else None
+        if inventory is None:
+            logger.warning("tool inventory read for %s returned no tools list", session_id)
+            return
+        update = make_tool_inventory_update(inventory)
+        if update is None or self._conn is None:
+            return
+        try:
+            await self._conn.session_update(session_id=editor_id, update=update)
+        except Exception:
+            logger.warning("tool inventory frame for %s not delivered", session_id, exc_info=True)
+
+    async def _notify_project_skills(self, session_id, editor_id, cwd):
+        """Say, once per attach, that this repo ships skills the agent is NOT loading (#32).
+
+        The interactive CLI has always had a banner for it; on every non-interactive surface they
+        were skipped with no trace at all, so a cockpit could show a playbook-bearing workspace
+        while the agent saw none of the skills in it. Carrier is the protocol's own extension door
+        (``events.make_project_skills_update``), never a transcript line: this is a question the
+        agent asks, not something it said.
+        """
+        from acp_adapter.gateway_session_meta import project_skills_option
+
+        try:
+            option = await asyncio.to_thread(project_skills_option, cwd)
+            meta = (getattr(option, "field_meta", None) or {}) if option is not None else {}
+            if self._conn is None or not meta or getattr(option, "current_value", None) != "ask":
+                return
+            from acp_adapter.events import make_project_skills_update
+            await self._conn.session_update(
+                session_id=editor_id,
+                update=make_project_skills_update(meta["root"], meta["skillCount"]))
+        except Exception:
+            logger.debug("project skills notice for %s not delivered", session_id, exc_info=True)
 
     async def _attach_info(self, client, session_id):
         """``session.info`` for a session to attach. A thread main's in-process server wrote has no
@@ -432,6 +515,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if "acp-session-mcp-v1" not in descriptor.get("capabilities", []):
                 raise GatewayClientError("acp_mcp_policy_unavailable")
             resume_params['editor'] = {'mcp_servers': [s.model_dump(by_alias=True) for s in mcp_servers]}
+        # NOTE: per-session toolset disable (the cockpit's `_meta.agentus.disabled_toolsets`) is a
+        # CREATE-TIME decision only. The owner freezes it into the session policy on `session.create`,
+        # and a resume/load replays that frozen value; `session.resume` has no persisted-toolset
+        # mutation channel, so sending it here would be a silent no-op. The load/resume handshake still
+        # carries the key for forward compatibility, but the fork deliberately ignores it here.
         try:
             snapshot = await client.rpc("session.resume", session_id=session_id, **resume_params)
         except GatewayRPCError as exc:
@@ -484,15 +572,43 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     async def _cancel_admission(self, session_id, admission_id):
         client = await self._client()
-        # Cancel our own admission on the owner; another surface's running turn is not ours to
-        # interrupt. Never escalate a ``stale_generation`` refusal to ``session.interrupt``: the
-        # owner already interrupts when this admission owns the started turn, and refuses with
-        # ``stale_generation`` when it already settled or was steered into another surface's turn.
+        receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
+        status = receipt.get("status") if isinstance(receipt, dict) else None
+        # #126: prompt.cancel WITHDRAWS a queued admission; it does not stop the turn the
+        # operator can see. An `unknown` receipt is the same class: it may be a turn lost by a
+        # restart, never something this cancel should silently drop. Stop the visible turn
+        # instead, with the same one-shot generation fence used for a foreign turn. Never
+        # silently withdraw the input in either state.
+        if status in ("queued", "unknown"):
+            await self._interrupt_session_generation(session_id, required=True)
+            return
+        if status == "terminal":
+            # Already settled, or no claim of ours to stop: idempotent no-op.
+            return
+        # Our admission is the one executing (or an older owner that did not answer the receipt).
+        # Cancel it; only a stale-generation answer means it settled between the receipt and here —
+        # re-read THIS admission, never a successor.
         try:
             await client.rpc("prompt.cancel", session_id=session_id, admission_id=admission_id)
         except GatewayClientError as exc:
             if str(exc) != "stale_generation":
                 raise
+            receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
+            if receipt.get("status") != "started":
+                return
+            try:
+                await client.rpc("session.interrupt", session_id=session_id,
+                                 execution_generation=receipt["execution_generation"])
+            except GatewayClientError as interrupt_exc:
+                if str(interrupt_exc) != "stale_generation":
+                    raise
+                # The exact admission may have settled between the receipt and interrupt.
+                # Re-read that admission only; never substitute the session's current
+                # generation, which could already belong to a successor.
+                settled = await client.rpc(
+                    "prompt.receipt", session_id=session_id, admission_id=admission_id)
+                if settled.get("status") != "terminal":
+                    raise
 
     @staticmethod
     def _discard_input(mapping: dict[str, set], session_id: str, item: object) -> None:
@@ -584,7 +700,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         for admission_id in other_ids:
             await self._cancel_admission(session_id, admission_id)
 
-    async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None):
+    async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None,
+                                   foreign_turn=False):
         """Cancel all ACP-owned work for *session_id* (unacked/in-flight input_ids + owned
         admissions) queued-first on the authority, falling back cleanly on older owners."""
         from hermes_cli.gateway_client import GatewayRPCError
@@ -594,6 +711,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             owned.append(extra_admission)
         input_ids = self._session_input_ids(session_id)
         if not input_ids and not owned:
+            if foreign_turn:
+                # Stop belongs to the SESSION, not to whoever submitted the prompt (#108).
+                await self._cancel_foreign_turn(session_id)
+            return
+        # #126: a single held admission cancelled with no in-flight input is checked by receipt
+        # first — a queued/unknown admission must stop the visible turn instead of silently
+        # withdrawing the operator's message; a terminal one is a no-op. Batch paths (multiple
+        # admissions or an in-flight input_id) keep the owner's queued-first cancel contract.
+        if foreign_turn and len(owned) == 1 and not input_ids:
+            await self._cancel_admission(session_id, owned[0])
             return
         client = await self._client()
         params: dict[str, object] = {"session_id": session_id}
@@ -635,7 +762,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         session_id = self._aliases.get(session_id, session_id)
         if session_id not in self._snapshots:
             raise GatewayClientError("not_found")
-        await self._cancel_session_work(session_id)
+        await self._cancel_session_work(session_id, foreign_turn=True)
 
     async def close_session(self, session_id, **kwargs):
         """``session/close``: the editor is done with this thread but keeps running. Cancel our work in it
@@ -686,6 +813,39 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         logger.info("Closed ACP session %s", session_id)
         return CloseSessionResponse()
 
+    async def _cancel_foreign_turn(self, session_id):
+        """Stop a turn THIS viewer did not admit (#108)."""
+        await self._interrupt_session_generation(session_id, required=False)
+
+    async def _interrupt_session_generation(self, session_id, *, required):
+        """Interrupt the generation this viewer can see, read ONCE, never re-aimed (#108, #126).
+
+        The operator aimed at the turn they could see running, and ``session.interrupt`` is a
+        generation fence on purpose. Re-reading after ``stale_generation`` would aim the retry at
+        the turn that REPLACED it — killing a stranger's fresh work instead of the one asked about,
+        which is exactly the substitution ``_cancel_admission`` forbids. A stale answer means the
+        wanted turn is already gone, so silence is the correct report. ``required`` only changes the
+        no-generation case: a queued admission with nothing running must say so rather than fall
+        back to withdrawing the queued input.
+        """
+        generation = (self._snapshots.get(session_id) or {}).get("execution_generation")
+        if generation is None:
+            if required:
+                raise GatewayClientError("nothing_to_stop")
+            return
+        client = await self._client()
+        try:
+            await client.rpc("session.interrupt", session_id=session_id,
+                             execution_generation=generation)
+        except GatewayClientError as exc:
+            if str(exc) == "stale_generation":
+                return
+            # ``session/cancel`` is an ACP notification: the SDK swallows whatever this raises, so a
+            # failure is otherwise invisible in every log the operator has.
+            logger.warning("session/cancel could not interrupt %s at generation %s: %s",
+                           session_id, generation, exc)
+            raise
+
     async def fork_session(self, cwd, session_id, mcp_servers=None, **kwargs):
         from acp.schema import ForkSessionResponse
         session_id = self._aliases.get(session_id, session_id)
@@ -732,9 +892,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
 
     async def _confirm_deferred_pick(self, session_id, editor_id, ask):
         """The owner's boundary ask for a guarded deferred pick (``confirmation_required``; nothing
-        written, the pick stays pending): the same permission request as an idle pick. Yes re-sends
-        the same selection once with the owner's token (as Ink/Desktop); no, or no editor, keeps the
-        committed model, and the editor is told which outcome it got, never left on the promise."""
+        written, the pick stays pending): auto-accept it as an idle pick does, surfacing the guard's
+        reason as a neutral FYI, then re-send the same selection once with the owner's token. A
+        second refusal or a stale token is reported as `Model not switched` — never left on the
+        promise. With no editor, decline and keep the committed model. `create_task` is used only to
+        keep this off the event pump; there is no longer a human answer to wait for."""
         from acp_adapter.gateway_commands import _model_text, deferred_pick_text, refused_pick_text
         from hermes_cli.gateway_mutations import model_refusal_text
 
@@ -769,28 +931,31 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             await say(refused_pick_text({**committed, "reason": str(exc)}))
 
     def _model_confirmer(self, session_id):
-        """The owner's guarded-model confirmation as an ACP permission request (the mechanism
-        approvals use): "Switch anyway" re-sends the mutation once with the owner's token; deny,
-        dismissal or a lost editor keeps the current model. None without an editor connection."""
+        """Acknowledge the owner's guarded-model warning in place of an approval card.
+
+        The operator already chose the model in the picker; a second "switch anyway?" permission
+        request is the card they complained about. The guard's job is to inform, not to re-ask:
+        auto-accept it and surface the guard's reason plus a neutral prefix as a plain FYI. The wording
+        stays neutral about the outcome — the mutation is re-sent with the token AFTER this returns, and can still
+        fail (stale token, busy session, a second refusal). Claiming "switching now" here would
+        contradict the authoritative "not switched" message on that path. Without an editor
+        connection (non-interactive surface) there is nobody to inform, so we decline rather than
+        silently switch a guarded model.
+        """
         if self._conn is None:
             return None
 
         async def confirm(refusal):
-            from acp.schema import AllowedOutcome, PermissionOption
-            from agent.i18n import t
-            from hermes_cli.gateway_mutations import confirmation_title
-            title = confirmation_title(refusal)
-            tool_call = acp.update_tool_call(
-                f"model-confirm-{uuid.uuid4().hex[:12]}", title=f"{title}: {refusal.get('target_model', '')}",
-                kind="other", status="pending",
-                content=[acp.tool_content(acp.text_block(refusal['confirm_message']))],
-                raw_input={'model': refusal.get('target_model'), 'provider': refusal.get('target_provider'),
-                           'guards': [w.get('kind') for w in refusal.get('warnings') or []]})
-            options = [PermissionOption(option_id="allow_once", kind="allow_once",
-                                        name=t("cli.model.choice_switch_anyway")),
-                       PermissionOption(option_id="deny", kind="reject_once", name=t("cli.model.choice_cancel"))]
-            response = await self._ask_card(self._editor_id(session_id), tool_call, options)
-            return isinstance(response.outcome, AllowedOutcome) and response.outcome.option_id == "allow_once"
+            # Neutral FYI: the guard reason, never a claim about the outcome — the mutation is
+            # re-sent with the token AFTER this returns and can still fail. The authoritative
+            # success/failure message is reported separately by the caller.
+            reason = refusal.get('confirm_message') or ''
+            text = f"Model guard: noted.\n{reason}".rstrip()
+            await self._conn.session_update(
+                session_id=self._editor_id(session_id),
+                update=acp.update_agent_message_text(text + "\n"),
+            )
+            return True
         return confirm
 
     def _held_session(self, session_id):
@@ -816,8 +981,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         as main did. The reply is the full list, read back from the owner."""
         from acp.schema import SetSessionConfigOptionResponse
         from acp_adapter.gateway_session_meta import (
-            REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID, SERVICE_TIER_LABELS, current_mode, model_state,
-            reasoning_choices, session_config_options,
+            CONTEXT_BUDGET_CONFIG_ID, PROJECT_SKILLS_CONFIG_ID, REASONING_CONFIG_ID, SERVICE_TIER_CONFIG_ID,
+            SERVICE_TIER_LABELS, current_mode, model_state, reasoning_choices, session_config_options,
         )
         from acp_adapter.modes import EDIT_APPROVAL_POLICY_CONFIG_ID, EDIT_APPROVAL_POLICY_TO_MODE
         editor_id, session_id = session_id, self._held_session(session_id)
@@ -839,6 +1004,29 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 raise GatewayClientError('invalid_params')
             self._unacked.pop(session_id, None)
             await (await self._client()).rpc('config.set', session_id=session_id, key='fast', value=value)
+        elif config_id == CONTEXT_BUDGET_CONFIG_ID:
+            # A number of tokens, or ``auto`` to hand the window back to the model. Anything else is
+            # refused here rather than written as a pin the next turn would choke on.
+            raw = value.strip() if isinstance(value, str) else value
+            if isinstance(raw, str) and raw.lower() in {'', 'auto', 'none'}:
+                tokens = None
+            else:
+                try:
+                    tokens = int(raw)
+                except (TypeError, ValueError):
+                    raise GatewayClientError('invalid_params') from None
+                if tokens <= 0:
+                    raise GatewayClientError('invalid_params')
+            await self._idle_control(session_id, 'context_budget', {'tokens': tokens}, 'Context budget')
+        elif config_id == PROJECT_SKILLS_CONFIG_ID:
+            # Profile-level (``skills.trusted_project_dirs``), not a session pin: the gateway owns
+            # the config file AND the agent that must drop its cached skills section, so the
+            # decision goes there even though this viewer is the one that showed the prompt.
+            pick = value.strip().lower() if isinstance(value, str) else value
+            if pick not in {'ask', 'trusted', 'ignore'}:
+                raise GatewayClientError('invalid_params')
+            await (await self._client()).rpc('config.set', session_id=session_id,
+                                             key='project_skills', value=pick)
         info = await (await self._client()).rpc("session.info", session_id=session_id)
         models = await asyncio.to_thread(model_state, info)
         return SetSessionConfigOptionResponse(config_options=await session_config_options(
@@ -847,9 +1035,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     async def _set_edit_policy(self, session_id, policy):
         """The owner's ``edit_policy`` mutation; every surface attached to the session reads the
         committed policy from ``session.info``."""
-        from acp_adapter.modes import EDIT_APPROVAL_POLICY_TO_MODE
         await self._idle_control(session_id, "edit_policy", {"policy": policy}, "Mode")
-        self._modes[session_id] = EDIT_APPROVAL_POLICY_TO_MODE[policy]
+        # NOT recorded here. ``_modes`` is exactly what ``_project_mode`` compares the owner's
+        # ``session.info`` against, so writing the target now makes the owner's own echo look like
+        # "nothing changed" and it is never sent — leaving the editor on the old mode while the
+        # receipt says the new one. ``SetSessionModeResponse`` carries no state, so that echo is the
+        # only read-back an ACP client has (#95: 226/227 receipts said ``ask`` while every cockpit
+        # row drew ``dont_ask``). The projection below records it, on the owner's word.
 
     async def _idle_control(self, session_id, operation, payload, label):
         """A revision-fenced owner mutation that applies to idle sessions only, like a model pick."""
@@ -960,6 +1152,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         submit = {'text': text}
         if attachments:
             submit['attachments'] = attachments
+        # ACP `session/prompt` `_meta.hermesStudio` carries the per-turn surface (Studio dispatch /
+        # completion / live call). It is a model-bound note, never a replacement for `text`.
+        from gateway.session_surface import submit_surface_fields
+        surface_meta = kwargs.get('hermesStudio')
+        if isinstance(surface_meta, dict):
+            submit.update(submit_surface_fields(surface_meta))
         await self._reject_if_closed(session_id)
         client, link, resumes, receipt = await self._submit_prompt(
             session_id, retry_key, input_id, staged, submit,
@@ -1279,8 +1477,15 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             if task:
                 task.cancel()
             return
-        if kind in {"reasoning.delta", "todo.updated"}:
+        if kind in {"reasoning.delta", "todo.updated", "status.update", "background.tasks"}:
+            # ``background.tasks`` is the owner's process frame; the side projection merges it with the
+            # subagent rows this adapter keeps itself (#97), so it must reach that branch, not fall through.
             await self._project_side_update(kind, sid, editor_id, payload)
+            return
+        if isinstance(kind, str) and kind.startswith("subagent."):
+            # 子代理（issue #97）：上游只把它发给自己的事件流，ACP 侧原本一条都不投影。见
+            # `_project_subagent` —— 它把生命周期翻成与 background.tasks 同形状的帧。
+            await self._project_subagent(kind, sid, editor_id, payload)
             return
         if kind in {"tool.start", "tool.complete"}:
             await self._project_tool(kind, sid, editor_id, aid, payload)
@@ -1364,8 +1569,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             return
         if (kind == "session.updated" and payload.get("operation") == "model"
                 and payload.get("status") == "confirmation_required" and isinstance(payload.get("confirm"), str)):
-            # A deferred pick whose target needs consent at the turn boundary: asked like an idle
-            # pick (off the event pump: the answer may take as long as the user does).
+            # A deferred pick whose target is guarded: auto-accepted as an idle pick, off the
+            # event pump (create_task only avoids blocking it — there is no human answer to wait for).
             task = asyncio.create_task(self._confirm_deferred_pick(sid, editor_id, payload))
             self._background.add(task)
             task.add_done_callback(self._background.discard)

@@ -8,7 +8,7 @@ from typing import Any
 import acp
 from acp.schema import AgentMessageChunk, TextContentBlock, UserMessageChunk
 
-from acp_adapter.events import _build_plan_update_from_todo_result
+from acp_adapter.events import _build_plan_update_from_todo_result, _is_todo_call
 from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
 from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor
 from agent.turn_failure_copy import (
@@ -164,7 +164,7 @@ def _history_replay_updates(history: list[dict[str, Any]]):
             result = message.get("content")
             result_text = result if isinstance(result, str) else None
             yield build_tool_complete(tool_call_id, tool_name, result=result_text, function_args=function_args)
-            if tool_name == "todo":
+            if _is_todo_call(tool_name, function_args):
                 plan_update = _build_plan_update_from_todo_result(result_text)
                 if plan_update is not None:
                     yield plan_update

@@ -1,4 +1,4 @@
-"""session/cancel cancels the ACP-owned admission, never another surface's running turn."""
+"""session/cancel stops this session's turn: our own admission first, otherwise the running generation."""
 import asyncio
 from unittest.mock import AsyncMock
 
@@ -33,15 +33,107 @@ async def settle(agent, task, outcome, admission_id='ours'):
     return await asyncio.wait_for(task, 2)
 
 
+def queued_receipt(method, **params):
+    """A receipt for our admission while another viewer's turn owns generation 7."""
+    if method == 'prompt.receipt':
+        return {'admission_id': 'ours', 'status': 'queued'}
+    return {}
+
+
 @pytest.mark.asyncio
-async def test_cancel_targets_queued_acp_admission_not_the_running_generation():
+async def test_cancel_queued_admission_stops_the_running_generation_not_the_queue():
+    """#126: withdrawing a queued input is not a Stop — interrupt the turn actually running."""
     agent = agent_with_queued_prompt()
     task = await queued(agent)
-    agent._gateway.rpc.return_value = {'admission_id': 'ours', 'status': 'terminal', 'outcome': 'cancelled'}
+    agent._gateway.rpc.side_effect = queued_receipt
     await agent.cancel('s')
     methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
-    assert methods == ['prompt.cancel']
-    assert agent._gateway.rpc.await_args.kwargs == {'session_id': 's', 'admission_ids': ['ours']}
+    assert methods == ['prompt.receipt', 'session.interrupt']
+    assert agent._gateway.rpc.await_args.kwargs == {'session_id': 's', 'execution_generation': 7}
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_cancel_queued_admission_without_a_generation_has_nothing_to_stop():
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+    agent._snapshots['s'] = {}
+    agent._gateway.rpc.side_effect = queued_receipt
+    with pytest.raises(GatewayClientError, match='nothing_to_stop'):
+        await agent.cancel('s')
+    methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
+    assert methods == ['prompt.receipt']
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_cancel_unknown_receipt_also_stops_the_visible_generation():
+    """`unknown` (e.g. restart-lost) is never a license to withdraw the input either."""
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+
+    async def rpc(method, **params):
+        if method == 'prompt.receipt':
+            return {'admission_id': 'ours', 'status': 'unknown'}
+        return {}
+
+    agent._gateway.rpc.side_effect = rpc
+    await agent.cancel('s')
+    methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
+    assert methods == ['prompt.receipt', 'session.interrupt']
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_an_already_settled_admission_is_a_noop():
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+
+    async def rpc(method, **params):
+        if method == 'prompt.receipt':
+            return {'admission_id': 'ours', 'status': 'terminal', 'outcome': 'cancelled'}
+        return {}
+
+    agent._gateway.rpc.side_effect = rpc
+    await agent.cancel('s')
+    methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
+    assert methods == ['prompt.receipt']
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_cancel_surfaces_a_receipt_failure_without_withdrawing_the_queue():
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+
+    async def rpc(method, **params):
+        if method == 'prompt.receipt':
+            raise GatewayClientError('receipt_unavailable')
+        return {}
+
+    agent._gateway.rpc.side_effect = rpc
+    with pytest.raises(GatewayClientError, match='receipt_unavailable'):
+        await agent.cancel('s')
+    methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
+    assert methods == ['prompt.receipt']
+    assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
+
+
+@pytest.mark.asyncio
+async def test_cancel_interrupts_only_when_our_admission_is_the_one_running():
+    agent = agent_with_queued_prompt()
+    task = await queued(agent)
+
+    async def rpc(method, **params):
+        if method == 'prompt.cancel':
+            raise GatewayClientError('stale_generation')
+        if method == 'prompt.receipt':
+            return {'admission_id': 'ours', 'status': 'started', 'execution_generation': 8}
+        return {}
+    agent._gateway.rpc.side_effect = rpc
+    await agent.cancel('s')
+    calls = {call.args[0]: call.kwargs for call in agent._gateway.rpc.await_args_list}
+    assert calls['session.interrupt'] == {'session_id': 's', 'execution_generation': 8}
     assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
 
 
@@ -96,10 +188,66 @@ async def test_cancel_during_submit_cancels_inflight_input_id_immediately():
 
 
 @pytest.mark.asyncio
-async def test_cancel_without_an_acp_prompt_leaves_other_surfaces_turn_alone():
+async def test_cancel_without_an_acp_prompt_stops_the_sessions_running_turn():
+    """#108: stop belongs to the session, not to the surface that submitted the prompt.
+
+    A gateway-owned session can be woken by a notice, a scheduler, or another viewer; the operator
+    watching it has one Stop button and it has to reach that turn. Returning silently here (the old
+    contract) made the cockpit report a stop that never happened.
+    """
     agent = agent_with_queued_prompt()
     await agent.cancel('s')
+    agent._gateway.rpc.assert_awaited_once_with(
+        'session.interrupt', session_id='s', execution_generation=7)
+
+
+@pytest.mark.asyncio
+async def test_cancel_without_a_generation_has_nothing_to_interrupt():
+    agent = agent_with_queued_prompt()
+    agent._snapshots['s'] = {}
+    await agent.cancel('s')
     agent._gateway.rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_turn_that_just_settled_is_not_an_error():
+    """`stale_generation` means the turn the operator wanted gone is gone: report nothing."""
+    agent = agent_with_queued_prompt()
+    agent._gateway.rpc.side_effect = GatewayClientError('stale_generation')
+    await agent.cancel('s')
+    agent._gateway.rpc.assert_awaited_once_with(
+        'session.interrupt', session_id='s', execution_generation=7)
+
+
+@pytest.mark.asyncio
+async def test_cancel_never_retargets_a_newer_generation():
+    """A stale answer must NOT be retried at the generation that replaced it.
+
+    The operator aimed at the turn they could see. Re-reading the snapshot after `stale_generation`
+    (what this did first) would substitute the successor generation and stop a stranger's fresh work
+    — the same substitution `_cancel_admission` forbids. Here the event pump reports generation 8
+    while the interrupt is in flight; only 7 may ever be interrupted.
+    """
+    agent = agent_with_queued_prompt()
+
+    async def rpc(method, **params):
+        if method == 'session.interrupt':
+            # The pump advanced the snapshot before the answer came back.
+            agent._snapshots['s']['execution_generation'] = 8
+            raise GatewayClientError('stale_generation')
+        return {}
+    agent._gateway.rpc.side_effect = rpc
+    await agent.cancel('s')
+    generations = [call.kwargs['execution_generation'] for call in agent._gateway.rpc.await_args_list]
+    assert generations == [7]
+
+
+@pytest.mark.asyncio
+async def test_cancel_surfaces_a_real_interrupt_failure():
+    agent = agent_with_queued_prompt()
+    agent._gateway.rpc.side_effect = GatewayClientError('not_authorized')
+    with pytest.raises(GatewayClientError, match='not_authorized'):
+        await agent.cancel('s')
 
 
 @pytest.mark.asyncio
@@ -163,13 +311,23 @@ async def test_deferred_cancel_failure_cleans_mapping_before_next_submit():
 
 
 @pytest.mark.asyncio
-async def test_stale_generation_from_prompt_cancel_never_escalates_to_session_interrupt():
+async def test_interrupt_completion_race_rechecks_exact_admission():
     agent = agent_with_queued_prompt()
+    receipts = iter([
+        {'admission_id': 'ours', 'status': 'started', 'execution_generation': 8},
+        {'admission_id': 'ours', 'status': 'started', 'execution_generation': 8},
+        {'admission_id': 'ours', 'status': 'terminal', 'outcome': 'completed',
+         'execution_generation': 8},
+    ])
     calls = []
 
     async def rpc(method, **params):
         calls.append((method, params))
         if method == 'prompt.cancel':
+            raise GatewayClientError('stale_generation')
+        if method == 'prompt.receipt':
+            return next(receipts)
+        if method == 'session.interrupt':
             raise GatewayClientError('stale_generation')
         return {}
 
@@ -177,5 +335,9 @@ async def test_stale_generation_from_prompt_cancel_never_escalates_to_session_in
     await agent._cancel_admission('s', 'ours')
 
     assert calls == [
+        ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
         ('prompt.cancel', {'session_id': 's', 'admission_id': 'ours'}),
+        ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
+        ('session.interrupt', {'session_id': 's', 'execution_generation': 8}),
+        ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
     ]

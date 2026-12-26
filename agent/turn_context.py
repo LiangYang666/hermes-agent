@@ -280,6 +280,10 @@ def _maybe_title_session_at_turn_start(
     agent: Any, messages: list[Any], title_user_message: Optional[str] = None,
 ) -> None:
     """Kick off auto-titling for the session's first user message; never fatal."""
+    # A Studio system delivery (completion wake) has no user words: its notice rides a surface
+    # note, and must never become a session title.
+    if getattr(agent, "_gateway_turn_system_delivery", False):
+        return
     session_db = _turn_session_db(agent)
     session_id = getattr(agent, "session_id", None)
     if not session_db or not session_id:
@@ -1285,9 +1289,15 @@ def _memory_turn_start_and_prefetch(
     # drop injected memory.
     if ext_prefetch_cache:
         with suppress(Exception):
-            _recall_indicator = agent._memory_manager.describe_recall()
+            _recall_indicator, _recall_items, _recall_truncated = agent._memory_manager.recall_payload()
             if _recall_indicator:
-                agent._emit_status(_recall_indicator)
+                # Structured kind (#134): a host reads ``statusKind='memory'`` instead of guessing
+                # from the English sentence (the recall items still ride in ``extra``).
+                agent._emit_status_kind(
+                    "memory", _recall_indicator,
+                    origin="memory_recall",
+                    extra=({"items": _recall_items, "truncated": _recall_truncated} if _recall_items else None),
+                )
     return ext_prefetch_cache
 
 

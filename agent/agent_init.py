@@ -42,7 +42,7 @@ from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resolve_memory_provider
-from agent.agent_init_session import _publish_session_id, stand_in_interface
+from agent.agent_init_session import _publish_session_id, handed_interface, stand_in_interface
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
     ToolCallGuardrailConfig, ToolCallGuardrailController
@@ -1627,6 +1627,15 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
 
     _model_cfg = _agent_cfg.get("model", {})
     _model_section = _model_cfg if isinstance(_model_cfg, dict) else {}
+    # The context budget is the SESSION's own. A gateway turn's config is the owning profile's, so a
+    # cockpit slot's ceiling lives on its launch policy instead: take ``model.context_length`` from
+    # there when the session pinned one (a plain CLI run has no active policy and reads the config).
+    _session_pin = None
+    with suppress(Exception):
+        from gateway.session_policy import session_context_pin
+        _session_pin = session_context_pin()
+        if _session_pin is not None:
+            _model_section = {**_model_section, "context_length": _session_pin}
 
     _config_context_length = _model_section.get("context_length")
     if _config_context_length is not None:
@@ -1655,6 +1664,13 @@ def _resolve_context_length(agent, _agent_cfg, base_url):
         _config_context_length = _scope_context_length_to_default_runtime(
             agent, _agent_cfg, _model_section, _custom_providers, _config_context_length, base_url
         )
+    if _session_pin is not None:
+        # The SESSION's pin describes the route this session runs, which is routinely NOT the
+        # profile's default model (a cockpit slot picks its own). The scoping above exists for the
+        # profile's pin — "a --model launch must not inherit the default's window" — so it must not
+        # discard the session's: doing so handed the turn the model's whole window and a 512K budget
+        # never compressed (#101).
+        _config_context_length = _session_pin
 
     # Reused by _check_compression_model_feasibility (aux compression model detection).
     agent._custom_providers = _custom_providers
@@ -2101,7 +2117,7 @@ def init_agent(
     _build_client(agent, api_key, base_url, fallback_model)
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
-    persistence = persistence if persistence is not None else stand_in_interface(session_db)
+    persistence = persistence if persistence is not None else stand_in_interface(session_db) or handed_interface(session_db)
     _init_session_state(
         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
         checkpoints_enabled, checkpoint_max_snapshots, checkpoint_max_total_size_mb, checkpoint_max_file_size_mb,

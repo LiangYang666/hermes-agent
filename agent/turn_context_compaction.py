@@ -344,6 +344,7 @@ def _preflight_compression(
 
     _should_compress_now = False
     _compress_block_reason = None
+    _native_deferred = False
     if _preflight_deferred:
         logger.info(
             "Skipping preflight compression: rough estimate ~%s >= %s is not anchored on "
@@ -385,6 +386,20 @@ def _preflight_compression(
             _apply_grown_window(agent, _compressor, _grown)
             _should_compress_now = _compressor.should_compress(_preflight_tokens)
     if _should_compress_now:
+        from agent.native_compaction import native_compaction_safe_for_next_request
+        if native_compaction_safe_for_next_request(
+            agent, request_tokens=_preflight_tokens, messages=out.messages,
+            system_prompt=out.active_system_prompt or "", tools=getattr(agent, "tools", None) or None,
+        ):
+            logger.info(
+                "Preflight compression deferred to native Responses compaction "
+                "(~%s tokens, window %s, session %s)",
+                f"{_preflight_tokens:,}", f"{getattr(_compressor, 'context_length', None)}",
+                getattr(agent, "session_id", None) or "none",
+            )
+            _should_compress_now = False
+            _native_deferred = True
+    if _should_compress_now:
         _run_preflight_passes(
             agent, out, _compressor, _preflight_tokens, system_message, effective_task_id
         )
@@ -399,7 +414,7 @@ def _preflight_compression(
         _clear_overflow_warn(agent)
         # Engine maintenance only when NO skip-branch fired: cooldown, deferred
         # estimate, or codex-native route keep the engine hook unconsulted.
-        if not (_compression_cooldown or _preflight_deferred or _codex_native_auto):
+        if not (_compression_cooldown or _preflight_deferred or _codex_native_auto or _native_deferred):
             _engine_preflight_maintenance(
                 agent, out, _compressor, _preflight_tokens, system_message, effective_task_id
             )

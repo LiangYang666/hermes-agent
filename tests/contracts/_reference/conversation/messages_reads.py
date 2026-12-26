@@ -14,6 +14,7 @@ from persistence.conversation.messages import (
     AnchoredView,
     AnchoredWindow,
     CompressionCooldown,
+    CompactionSummaryMarker,
     ConversationMessage,
     ConversationPeer,
     ConversationRequest,
@@ -193,6 +194,16 @@ class MessageReadsMixin(MessageBase):
     def active_watermark(self, session_id: SessionId) -> Watermark:
         ids = self.active_message_ids(session_id)
         return Watermark(last_active=ids[-1] if ids else None)
+
+    def latest_active_summary(self, session_id: SessionId) -> Optional[CompactionSummaryMarker]:
+        scope = self._backend.scope
+        transcript = self._transcript(scope, session_id)
+        if transcript is None:
+            return None
+        for row in reversed(transcript.active()):
+            if row.message.compressed_summary:
+                return CompactionSummaryMarker(row_id=MessageId(row.id), message_uid=row.message.message_uid)
+        return None
 
     def count_all(self) -> int:
         # A deleted session's transcript goes with it: the sessions reference retires the id and leaves this namespace alone.

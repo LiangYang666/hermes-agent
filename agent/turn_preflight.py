@@ -349,6 +349,21 @@ def compress_after_tool_results(
     ):
         if defer_for_running_prepared(agent, messages, _real_tokens):
             return _verdict(False)
+        from agent.native_compaction import native_compaction_safe_for_next_request
+        if native_compaction_safe_for_next_request(
+            agent, request_tokens=_real_tokens, messages=messages,
+            system_prompt=active_system_prompt or "", tools=getattr(agent, "tools", None) or None,
+        ):
+            # Over the local trigger, but the next request is proven safe and carries
+            # context_management: give server-side compaction its turn instead of a
+            # multi-minute local llm_summary (#168). Unsafe/unavailable falls through.
+            logger.info(
+                "Post-tool compression deferred to native Responses compaction "
+                "(~%s tokens, window %s, session %s)",
+                f"{_real_tokens:,}", f"{getattr(_compressor, 'context_length', None)}",
+                getattr(agent, "session_id", None) or "none",
+            )
+            return _verdict(False)
         agent._deferred_prepared_pass = None
         compression_attempts += 1
         # Compression is running: reset blocked-overflow warning dedup so a

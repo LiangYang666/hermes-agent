@@ -255,12 +255,12 @@ def test_compression_heartbeat_is_silent_for_quiet_context_engines(tmp_path: Pat
     assert all(m != COMPACTION_HEARTBEAT_STATUS for _, m in status_events)
     assert "context compression in progress" in touch_calls  # DB touches still ran
 
-def test_lock_contender_preserves_terminal_compaction_lifecycle(tmp_path: Path) -> None:
-    """A lock loser still closes the structured compaction lifecycle.
+def test_lock_contender_does_not_announce_or_claim_success(tmp_path: Path) -> None:
+    """A lock loser announces nothing and never claims compaction completed.
 
-    The gateway independently filters this routine notice for chat surfaces
-    unless ``compression.progress_notices`` is enabled.  The low-level event
-    must remain available so the desktop can retire its compaction phase.
+    It never owns the lease, so emitting a start or a terminal edge would make some
+    other path's background compaction look like this attempt's success. The skip
+    warning still lands once so manual /compress can explain the defer.
     """
     from agent.conversation_compression import COMPACTION_DONE_STATUS
 
@@ -282,7 +282,10 @@ def test_lock_contender_preserves_terminal_compaction_lifecycle(tmp_path: Path) 
 
     assert returned is messages
     assert getattr(agent, "_compression_skipped_due_to_lock", None) == "winner"
-    assert status_events.count(("compacted", COMPACTION_DONE_STATUS)) == 1
+    assert all(event != "lifecycle" for event, _ in status_events)
+    assert all(event != "compacted" for event, _ in status_events)
+    assert ("compacted", COMPACTION_DONE_STATUS) not in status_events
+    assert any(event == "warn" and "Skipping concurrent compression" in text for event, text in status_events)
 
 def test_failed_session_split_does_not_announce_compaction_complete(tmp_path: Path) -> None:
     """A failed durable split must not emit a successful completion edge."""
