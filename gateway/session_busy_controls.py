@@ -257,10 +257,12 @@ def adopts_owner_agent(authority, ref):
         return False
 
 
-def person_input_joined(authority, ref, *, client=None):
+def person_input_joined(authority, ref, *, client=None, sender=None):
     """An accepted ``session.steer``/``session.redirect``/``prompt.steer_queued`` joined the running
     turn: its event no longer answers only a Hermes producer, so ``turn_origin()`` reads ``None``
-    for the rest of it. When *client* is supplied, ``turn_client()`` reflects it as well."""
+    for the rest of it. When *client* is supplied, ``turn_client()`` reflects it as well. *sender*
+    (the joining party's sender id) converges the running event's actor as a merged message does
+    (``MessageEvent.person_joined``): a caller that passes no sender leaves the actor as it was."""
     from gateway.session_detached import running_key
     live = authority.sessions.get(ref.session_id)
     if live is None:
@@ -270,27 +272,37 @@ def person_input_joined(authority, ref, *, client=None):
     state = peek(running_key(runner, live.route, ref.session_id)) if peek else None
     running = state.turn.running_event() if state is not None else None
     if running is not None:
-        running.clear_turn_origin()
-        if client is not None:
-            setter = getattr(running, 'set_turn_client', None)
-            if callable(setter):
-                setter(client)
+        joined = getattr(running, 'person_joined', None)
+        if callable(joined):
+            joined(client=client, sender=sender)
+        else:  # duck-typed turn events without person_joined: the older half of the join only
+            running.clear_turn_origin()
+            if client is not None:
+                setter = getattr(running, 'set_turn_client', None)
+                if callable(setter):
+                    setter(client)
 
 
 def deliver_latched_steers(authority, session_id, agent, steers):
-    """Deliver latched ``(text, voice, client)`` steers to *agent* under ``live.event_stream.lock``."""
+    """Deliver latched ``(text, voice, client, sender)`` steers to *agent* under
+    ``live.event_stream.lock``."""
     from gateway.session_contract import SessionRef
     ref = SessionRef(authority.profile_id, session_id)
-    for text, voice, client in steers:
+    for text, voice, client, sender in steers:
         agent.steer(text, **({'voice': voice} if voice else {}))
-        person_input_joined(authority, ref, client=client)
+        person_input_joined(authority, ref, client=client, sender=sender)
 
 
-def notify_person_joined(authority, ref, connection):
-    """Call :func:`person_input_joined`, forwarding *connection*'s client label only when present."""
-    client = getattr(connection, 'client', None)
-    if client is not None:
-        person_input_joined(authority, ref, client=client)
+def notify_person_joined(authority, ref, connection=None, *, client=None, sender=None):
+    """Call :func:`person_input_joined`, forwarding *connection*'s client label and sender (its
+    actor subject) when present alongside any *client*/*sender* the caller names itself."""
+    if connection is not None:
+        if client is None:
+            client = getattr(connection, 'client', None)
+        if sender is None:
+            sender = getattr(getattr(connection, 'actor', None), 'subject', None)
+    if client is not None or sender is not None:
+        person_input_joined(authority, ref, client=client, sender=sender)
     else:
         person_input_joined(authority, ref)
 
@@ -370,9 +382,11 @@ async def correct(connection, ref, params, *, verb):
         # Accepted for this exact claim before its turn built an agent: steer_agent latches it for
         # the agent this generation adopts, never a later one.
         client = getattr(connection, 'client', None) if verb == 'steer' else None
+        sender = getattr(getattr(connection, 'actor', None), 'subject', None)
         agent, latched = authority.steer_agent(
             ref, generation, delivered_text if verb == 'steer' else None, voice,
             **({'client': client} if client is not None else {}),
+            **({'sender': sender} if sender is not None else {}),
         )
         if latched:
             notify_person_joined(authority, ref, connection)

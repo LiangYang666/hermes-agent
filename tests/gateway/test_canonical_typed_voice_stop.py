@@ -107,7 +107,7 @@ async def test_a_stop_typed_as_a_busy_correction_ends_the_voice_chat_and_reaches
     ``session.redirect``/``session.steer``, not ``prompt.submit``: the same stop decision covers them."""
     voice_owner.runner._voice_mode['s'] = 'voice_only'
     agent_calls = []
-    voice_owner.authority.steer_agent = lambda *a: agent_calls.append(a) or (None, True)
+    voice_owner.authority.steer_agent = lambda *a, **k: agent_calls.append(a) or (None, True)
     with voice_owner.db:
         reply = await _call(_connection(voice_owner.authority), method, text='stop', execution_generation=0)
     assert reply.get('result') == {'voice_stopped': True}, reply
@@ -118,7 +118,7 @@ async def test_a_stop_typed_as_a_busy_correction_ends_the_voice_chat_and_reaches
 @pytest.mark.asyncio
 async def test_other_busy_corrections_still_reach_the_turn(voice_owner):
     voice_owner.runner._voice_mode['s'] = 'voice_only'
-    voice_owner.authority.steer_agent = lambda *a: (None, True)
+    voice_owner.authority.steer_agent = lambda *a, **k: (None, True)
     voice_owner.authority.check_approval_generation = lambda *a: None
     with voice_owner.db:
         reply = await _call(_connection(voice_owner.authority), 'session.steer', text='stop doing that',

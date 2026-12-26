@@ -200,12 +200,16 @@ def _deliver(authority, session_id, generation, agent, admission_id, text, yield
     return True, False
 
 
-def _deliver_and_notify(authority, ref, generation, agent, admission_id, text, connection, yield_goal) -> tuple[bool, bool]:
+def _deliver_and_notify(authority, ref, generation, agent, admission_id, text, connection, yield_goal,
+                        *, client=None, sender=None) -> tuple[bool, bool]:
     """Deliver under ``live.event_stream.lock`` and notify the running turn on first delivery only."""
     delivered, newly_delivered = _deliver(authority, ref.session_id, generation, agent, admission_id, text, yield_goal)
     if newly_delivered and authority.executing.get(ref.session_id) == generation:
         from gateway.session_busy_controls import notify_person_joined
-        notify_person_joined(authority, ref, connection)
+        if client is None and sender is None:
+            notify_person_joined(authority, ref, connection)
+        else:
+            notify_person_joined(authority, ref, connection, client=client, sender=sender)
     return delivered, newly_delivered
 
 
@@ -270,11 +274,13 @@ async def steer_queued(connection, ref, params):
 
 
 async def transfer_to_running(authority, ref, admission_id, text, *, generation=None, connection=None,
-                              yield_goal=False, interrupted_at=None):
+                              yield_goal=False, interrupted_at=None, client=None, sender=None):
     """Hand the queued admission *admission_id* (its *text*) to the session's running claim (only
     claim *generation* when given) -> the committed row. Refused (``session_idle``,
     ``steer_unavailable``, ``admission_started``) with the row left in its queue place; the caller
-    decided the row may be steered at all."""
+    decided the row may be steered at all. A caller with no connection (the API server's
+    ``if_busy`` steer) names its own *client* label and *sender*; they reach the running turn's
+    ``person_input_joined`` on delivery."""
     from gateway.session_control_actions import pause_interrupted_goal
     interrupted_at = time.time() if interrupted_at is None else interrupted_at
     handle = authority._handle(ref)
@@ -304,7 +310,7 @@ async def transfer_to_running(authority, ref, admission_id, text, *, generation=
     if fresh:
         with live.event_stream.lock:
             delivered, fresh = _deliver_and_notify(authority, ref, generation, agent, admission_id, text,
-                                                   connection, yield_goal)
+                                                   connection, yield_goal, client=client, sender=sender)
         if not delivered:
             # The claim ended first: the text reached nobody, so the admission is queued again.
             await tracked_write(authority, partial(admissions.revert_steer, epoch=authority.epoch,

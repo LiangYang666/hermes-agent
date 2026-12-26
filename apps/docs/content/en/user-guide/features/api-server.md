@@ -549,6 +549,15 @@ correction returns losslessly to its FIFO place and runs once as its own turn.
 `display.busy_input_mode` setting governs chat surfaces only; it never changes `/v1/runs`.
 Feature-detect `features.run_if_busy` in `GET /v1/capabilities`.
 
+Both `POST /v1/runs/{run_id}/steer` and `POST /v1/runs` accept an optional `client` object — the
+same self-declared label `session.create` takes (`name`, optional `version` and `kind`) — naming
+the caller for a steer that joins the running turn. When such a steer is accepted, the turn's
+`turn_client()` reports the joining caller's label for the rest of the turn (a steer that declares
+none leaves the recorded label as it was, as over the gateway WebSocket); the steer's
+`turn_origin()` is cleared either way. On `POST /v1/runs` the label applies only to the join a
+`if_busy: "steer"` request makes — it does not stamp a run's own turn. A malformed label is
+`400 invalid_client`. The label is a self-declared hint, never an authentication or a permission.
+
 ### POST /v1/runs/\{run_id\}/cancel
 
 Withdraw a run that is still `queued` behind its session's running turn. Answers `200` with the
