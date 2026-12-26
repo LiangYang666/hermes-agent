@@ -1427,14 +1427,16 @@ class SessionAuthority:
         return (execution.get('execution_generation') == generation
                 and execution.get('admission_id') in self.pending_results)
 
-    def steer_agent(self, ref, generation, text, voice=None, *, client=None):
+    def steer_agent(self, ref, generation, text, voice=None, *, client=None, sender=None):
         """The agent a steer for this running generation reaches; the caller holds the session's
         event_stream.lock after check_approval_generation. Before the turn adopts its agent the
         resident one is the previous turn's cached agent, which this turn may replace, so *text* is
         latched for the agent this generation adopts (adopt_agent, under the same lock):
-        ``(None, True)``. A claim with no steer seam (cron, managed worker) latches nothing, nor does
-        a returned one: its agent is done and the route's may be the next turn's (``(None, False)``).
-        So is one whose loop ended and is only settling its job card (``cronjob_turn_proposals.finish``)."""
+        ``(None, True)``. The latch carries the joiner's *client* label and *sender* too, so adopt
+        converges the running turn's actor (``person_input_joined``). A claim with no steer seam
+        (cron, managed worker) latches nothing, nor does a returned one: its agent is done and the
+        route's may be the next turn's (``(None, False)``). So is one whose loop ended and is only
+        settling its job card (``cronjob_turn_proposals.finish``)."""
         if self._execution_returned(ref, generation):
             return None, False
         from gateway.run_plugin_injection import wake_background_wait
@@ -1448,7 +1450,8 @@ class SessionAuthority:
         if agent is not None or text is None or not adopts_owner_agent(self, ref):
             return agent, False
         latched, texts = self.pending_steers.get(ref.session_id, (None, []))
-        steer = (text, voice, dict(client) if isinstance(client, dict) else client)  # ``voice``: voice_turn_route
+        # ``voice``: voice_turn_route; ``client``/``sender``: the joining person's labels
+        steer = (text, voice, dict(client) if isinstance(client, dict) else client, sender)
         self.pending_steers[ref.session_id] = (generation, [*texts, steer] if latched == generation else [steer])
         return None, True
 

@@ -545,6 +545,19 @@ def _request_turn_author(body: dict[str, Any]) -> Optional[dict[str, Any]]:
     return parse_turn_author(raw)
 
 
+def _request_client_label(body: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Normalized body ``client`` (the self-declared label ``session.create`` takes), None when absent
+    or null, ValueError when it is not a valid label. It labels the join a steer makes into a running
+    turn (``turn_client()``): never an authentication or permission."""
+    raw = body.get("client")
+    if raw is None:
+        return None
+    from gateway.session_client import client_problem, normalized_client
+    if problem := client_problem(raw):
+        raise ValueError("client " + problem)
+    return normalized_client(raw)
+
+
 _USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens")
 
 
