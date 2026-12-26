@@ -64,7 +64,7 @@ async def test_the_project_skills_card_answers_through_the_owner(monkeypatch, tm
                 return dict(info)
             return {'key': 'project_skills', 'value': 'trusted', 'root': '/repo', 'changed': True}
 
-    agent = HermesACPAgent()
+    agent = GatewayACPAgent()
     agent._gateway = RPC()
     agent._snapshots['s'] = {'revision': 1, 'execution_generation': 1}
     await agent.set_config_option(config_id='project_skills', session_id='s', value='trusted')

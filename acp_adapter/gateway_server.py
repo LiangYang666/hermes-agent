@@ -129,6 +129,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # Input ids whose deferred cancel is armed for older-owner fallback (scoped per input_id
         # so a newer prompt's staging or submit can never steal another prompt's cancellation).
         self._pending_cancel_inputs: set[str] = set()
+        # Input ids whose deferred cancel came from the older-owner fallback: that compatibility
+        # path withdraws the queued prompt (upstream contract), not fork #126's stop-visible-turn.
+        self._legacy_deferred_cancel_inputs: set[str] = set()
         # Gate events signalled once active older-owner fallbacks finish withdrawing queued siblings,
         # so a late-acked running prompt's deferred cancel never interrupts before queued work is withdrawn.
         self._legacy_queued_done: dict[str, set[asyncio.Event]] = {}
@@ -661,7 +664,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             *([retained[1]] if retained is not None else []),
         ]))
 
-    async def _cancel_legacy_fallback(self, client, session_id, input_ids, owned, *, stop_turn=True):
+    async def _cancel_legacy_fallback(self, client, session_id, input_ids, owned):
         """Fallback for older owners without ``input_ids``/``admission_ids`` support: scope
         deferred cancel per still-in-flight ``input_id`` and cancel resolved admissions
         queued-first (classified by ``prompt.receipt`` when more than one is targeted)."""
@@ -670,6 +673,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         for iid in input_ids:
             if iid in still_inflight:
                 self._pending_cancel_inputs.add(iid)
+                self._legacy_deferred_cancel_inputs.add(iid)
                 has_deferred = True
         self._unacked_inputs.pop(session_id, None)
         seen: set[str] = set()
@@ -700,14 +704,17 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                             status = None
                         (queued_ids if status == "queued" else other_ids).append(aid)
                     for admission_id in queued_ids:
-                        await self._cancel_admission(session_id, admission_id, stop_turn=stop_turn)
+                        # Older-owner fallback keeps the upstream batch contract: withdraw ACP
+                        # work; fork #126's stop-the-visible-turn applies to the modern
+                        # single-admission Stop / receipt path, not to this compatibility batch.
+                        await self._cancel_admission(session_id, admission_id, stop_turn=False)
                 else:
                     other_ids.extend(pending)
         finally:
             gate.set()
             self._discard_input(self._legacy_queued_done, session_id, gate)
         for admission_id in other_ids:
-            await self._cancel_admission(session_id, admission_id, stop_turn=stop_turn)
+            await self._cancel_admission(session_id, admission_id, stop_turn=False)
 
     async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None,
                                    foreign_turn=False):
@@ -745,8 +752,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     self._mark_input_cancelled(session_id, iid)
                 return
             if str(exc) == "invalid_params":
-                await self._cancel_legacy_fallback(client, session_id, input_ids, owned,
-                                                   stop_turn=foreign_turn)
+                await self._cancel_legacy_fallback(client, session_id, input_ids, owned)
                 return
             raise
         if isinstance(receipt, dict):
@@ -1189,9 +1195,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             await self._after_ack(session_id, admission_id, link, resumes)
             if input_id in self._pending_cancel_inputs:
                 self._pending_cancel_inputs.discard(input_id)
+                legacy = input_id in self._legacy_deferred_cancel_inputs
+                self._legacy_deferred_cancel_inputs.discard(input_id)
                 for gate in list(self._legacy_queued_done.get(session_id, ())):
                     await gate.wait()
-                await self._cancel_admission(session_id, admission_id)
+                await self._cancel_admission(session_id, admission_id, stop_turn=not legacy)
             async with self._changed:
                 await self._changed.wait_for(lambda: admission_id in self._terminals or self._failure is not None
                                             or self._link != link or admission_id in self._lost
