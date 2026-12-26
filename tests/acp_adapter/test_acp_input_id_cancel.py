@@ -1,6 +1,7 @@
 """Real-SessionAuthority E2E tests for server-side input_id cancellation, pre-admission
 tombstones, and ACP Stop/Close cancellation of unacked & in-flight submissions."""
 import asyncio
+import threading
 
 import acp
 import pytest
@@ -484,8 +485,9 @@ async def test_stop_and_close_of_acked_transferred_steer_leave_receiving_turn_ru
     owner, tmp_path, monkeypatch, action,
 ):
     """Real-authority E2E: another surface's turn A is running and ACP's acknowledged queued
-    prompt B (with no unacked inputs) is transferred into A via ``prompt.steer_queued``. ACP
-    Stop/Close uses the batch path so the persisted-row ownership guard leaves A running."""
+    prompt B (with no unacked inputs) is transferred into A via ``prompt.steer_queued``.
+    Fork #108: ACP Stop reaches the visible session turn (A is interrupted); fork close_session
+    still uses the ACP-owned batch path and leaves another surface's turn running."""
     from tests.gateway.test_prompt_queued_transfer import BufferedAgent
 
     monkeypatch.chdir(tmp_path)
@@ -503,7 +505,16 @@ async def test_stop_and_close_of_acked_transferred_steer_leave_receiving_turn_ru
         if event.text == 'A':
             row = owner.authority.persistence.admissions.list(session_id=owner.sid)[0]
             a_generation.append(row.generation)
-            owner.authority.adopt_agent(owner.sid, row.generation, BufferedAgent())
+            fake = BufferedAgent()
+            # Fork #108: ACP Stop is session-scoped, so the foreign-turn interrupt now reaches this
+            # fake agent; give it the InterruptControlMixin state a real turn has bound.
+            vars(fake).update(
+                _execution_thread_id=None, _interrupt_requested=False,
+                _executing_tools=False, _pending_redirect_lock=threading.Lock(),
+                _pending_redirect=None, _active_children_lock=threading.Lock(),
+                _active_children=[], quiet_mode=True,
+            )
+            owner.authority.adopt_agent(owner.sid, row.generation, fake)
             started.set()
             await hold.wait()
         return await handle(event)
@@ -514,7 +525,7 @@ async def test_stop_and_close_of_acked_transferred_steer_leave_receiving_turn_ru
 
     async def wire(method, **kw):
         result = await rpc(method, **kw)
-        if method == 'prompt.cancel':
+        if method == 'prompt.cancel' or (method == 'session.interrupt' and action == 'cancel'):
             cancel_done.set()
         return result
 
@@ -533,7 +544,10 @@ async def test_stop_and_close_of_acked_transferred_steer_leave_receiving_turn_ru
         if action == 'cancel':
             await asyncio.wait_for(agent.cancel(owner.sid), 5)
             await asyncio.wait_for(cancel_done.wait(), 5)
-            assert a_generation[0] not in interrupted_generations
+            # Fork #108: Stop belongs to the session, so ACP cancel interrupts the visible foreign
+            # turn even after its queued steer was transferred into it. Close still only withdraws
+            # ACP-owned work and leaves another surface's turn running.
+            assert a_generation[0] in interrupted_generations
             hold.set()
             await _settled(owner, 2)
         else:
@@ -543,7 +557,7 @@ async def test_stop_and_close_of_acked_transferred_steer_leave_receiving_turn_ru
             hold.set()
             await _settled(owner, 2)
             await asyncio.wait_for(close, 5)
-        assert interrupted_generations == []
+        assert interrupted_generations == ([a_generation[0]] if action == 'cancel' else [])
     finally:
         hold.set()
         await asyncio.wait_for(asyncio.gather(prompt_b, return_exceptions=True), 5)
