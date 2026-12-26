@@ -965,13 +965,13 @@ async def test_older_owner_fallback_withdraws_late_acked_queued_before_interrupt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action', ['cancel', 'close_session'])
-async def test_older_owner_fallback_of_transferred_steer_reaches_receiving_turn(
+async def test_older_owner_fallback_of_transferred_steer_never_interrupts_receiving_turn(
     owner, tmp_path, monkeypatch, action,
 ):
     """Against an older owner that rejects batch ``prompt.cancel`` with ``invalid_params``,
     when another surface owns running turn A, ACP's queued B is steered into A, and ACP queues C,
-    fork #126 makes Stop interrupt A's pinned generation when it meets a queued admission;
-    close_session is not Stop and still withdraws ACP's queued C without touching A."""
+    Stop/Close withdraws C and fails closed on B's ``stale_generation`` refusal without ever
+    escalating to ``session.interrupt`` on A."""
     from hermes_cli.gateway_client import GatewayRPCError
     from tests.gateway.test_prompt_queued_transfer import BufferedAgent
 
@@ -988,14 +988,7 @@ async def test_older_owner_fallback_of_transferred_steer_reaches_receiving_turn(
         if event.text == 'A':
             row = owner.authority.persistence.admissions.list(session_id=owner.sid)[0]
             receiver.append(row.generation)
-            fake = BufferedAgent()
-            vars(fake).update(
-                _execution_thread_id=None, _interrupt_requested=False,
-                _executing_tools=False, _pending_redirect_lock=threading.Lock(),
-                _pending_redirect=None, _active_children_lock=threading.Lock(),
-                _active_children=[], quiet_mode=True,
-            )
-            owner.authority.adopt_agent(owner.sid, row.generation, fake)
+            owner.authority.adopt_agent(owner.sid, row.generation, BufferedAgent())
             started.set()
             await release.wait()
         return await run(event)
@@ -1026,7 +1019,7 @@ async def test_older_owner_fallback_of_transferred_steer_reaches_receiving_turn(
         if action == 'cancel':
             await asyncio.wait_for(agent.cancel(owner.sid), 5)
             await asyncio.wait_for(fallback_done.wait(), 5)
-            assert receiver[0] in interrupts
+            assert receiver[0] not in interrupts
             release.set()
             await _settled(owner, 3)
         else:
@@ -1036,13 +1029,9 @@ async def test_older_owner_fallback_of_transferred_steer_reaches_receiving_turn(
             release.set()
             await _settled(owner, 3)
             await asyncio.wait_for(close, 5)
-        assert (interrupts and set(interrupts) == {receiver[0]}) if action == 'cancel' else interrupts == []
+        assert interrupts == []
         assert 'C' not in owner.executed
     finally:
         release.set()
-        # Fork #126 keeps the queued admission (it is not a Stop-withdraw); drop the local
-        # prompt readers instead of waiting for a queue the interrupted turn no longer drains.
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
         agent._event_task.cancel()
