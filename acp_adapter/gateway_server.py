@@ -193,7 +193,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         from acp_adapter.auth import build_auth_methods
         return InitializeResponse(protocol_version=acp.PROTOCOL_VERSION,
             agent_info=Implementation(name="hermes-agent", version=__version__),
-            agent_capabilities=AgentCapabilities(load_session=True,
+            agent_capabilities=AgentCapabilities(field_meta={"hermesStudio": {"surfaceV1": True}}, load_session=True,
                 prompt_capabilities=PromptCapabilities(image=True),
                 session_capabilities=SessionCapabilities(close=SessionCloseCapabilities(), fork=SessionForkCapabilities(),
                                                          list=SessionListCapabilities(), resume=SessionResumeCapabilities())),
