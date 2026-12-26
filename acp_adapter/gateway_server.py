@@ -570,8 +570,17 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     async def resume_session(self, cwd, session_id, mcp_servers=None, **kwargs):
         return ResumeSessionResponse(**await self._resume(cwd, session_id, mcp_servers))
 
-    async def _cancel_admission(self, session_id, admission_id):
+    async def _cancel_admission(self, session_id, admission_id, *, stop_turn: bool = True):
         client = await self._client()
+        if not stop_turn:
+            # close_session is not a Stop: withdraw our queued work rather than interrupting the
+            # visible turn (#108/#126 apply to session/cancel, not to detaching the editor).
+            try:
+                await client.rpc("prompt.cancel", session_id=session_id, admission_id=admission_id)
+            except GatewayClientError as exc:
+                if str(exc) != "stale_generation":
+                    raise
+            return
         receipt = await client.rpc("prompt.receipt", session_id=session_id, admission_id=admission_id)
         status = receipt.get("status") if isinstance(receipt, dict) else None
         # #126: prompt.cancel WITHDRAWS a queued admission; it does not stop the turn the
@@ -652,7 +661,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             *([retained[1]] if retained is not None else []),
         ]))
 
-    async def _cancel_legacy_fallback(self, client, session_id, input_ids, owned):
+    async def _cancel_legacy_fallback(self, client, session_id, input_ids, owned, *, stop_turn=True):
         """Fallback for older owners without ``input_ids``/``admission_ids`` support: scope
         deferred cancel per still-in-flight ``input_id`` and cancel resolved admissions
         queued-first (classified by ``prompt.receipt`` when more than one is targeted)."""
@@ -691,14 +700,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                             status = None
                         (queued_ids if status == "queued" else other_ids).append(aid)
                     for admission_id in queued_ids:
-                        await self._cancel_admission(session_id, admission_id)
+                        await self._cancel_admission(session_id, admission_id, stop_turn=stop_turn)
                 else:
                     other_ids.extend(pending)
         finally:
             gate.set()
             self._discard_input(self._legacy_queued_done, session_id, gate)
         for admission_id in other_ids:
-            await self._cancel_admission(session_id, admission_id)
+            await self._cancel_admission(session_id, admission_id, stop_turn=stop_turn)
 
     async def _cancel_session_work(self, session_id, *, tolerate_not_found=False, extra_admission=None,
                                    foreign_turn=False):
@@ -736,7 +745,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     self._mark_input_cancelled(session_id, iid)
                 return
             if str(exc) == "invalid_params":
-                await self._cancel_legacy_fallback(client, session_id, input_ids, owned)
+                await self._cancel_legacy_fallback(client, session_id, input_ids, owned,
+                                                   stop_turn=foreign_turn)
                 return
             raise
         if isinstance(receipt, dict):
