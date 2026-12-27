@@ -162,6 +162,12 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
         frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
+    from gateway.model_default_decode import normalize_model_block, decode_model_default
+    frozen, block_model, _ = normalize_model_block(frozen)
+    if not model and block_model:
+        model = block_model
+    elif model:
+        model = decode_model_default(model, (frozen.get('model') or {}).get('provider') or '', config=frozen)[0] or model
     provider = (frozen.get('model') or {}).get('provider')
     launch_url = json.loads(policy.request_json).get('base_url')
     if launch_url:

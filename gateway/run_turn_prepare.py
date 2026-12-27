@@ -58,9 +58,16 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
     from gateway.session_policy import route_launch_key
     from gateway.session_worker_construct import route_runtime
     from gateway.session_authorities import active_authority
+    from gateway.model_default_decode import normalize_model_block, decode_model_default
     authority = active_authority(runner)
     # A follow_profile_config session's route is the profile's current one, model and endpoint from one read.
     frozen, model = policy.effective(authority)
+    frozen, block_model, _ = normalize_model_block(frozen)
+    if model:
+        model = decode_model_default(
+            model, (frozen.get('model') or {}).get('provider') or '', config=frozen)[0] or model
+    elif block_model:
+        model = block_model
     provider = (frozen.get('model') or {}).get('provider')
     runtime, fallback_entry = route_runtime(policy, frozen, model, route_launch_key(authority, policy, frozen),
                                             fallback=fallback)

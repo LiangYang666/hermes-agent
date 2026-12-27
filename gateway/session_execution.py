@@ -243,6 +243,15 @@ class GatewaySessionAgentMixin:
         hits) or build a fresh one. Returns (agent, reused_cached_agent)."""
         ctx = self._ctx
         runner = self._runner
+        # A route resolved from a profile default may still carry a qualified ``provider:model``
+        # (e.g. a frozen receipt written before the decode landed): the wire gets the bare id.
+        from gateway.model_default_decode import decode_model_default
+        turn_route = dict(turn_route)
+        turn_route["model"] = decode_model_default(
+            turn_route.get("model") or "",
+            (turn_route.get("runtime") or {}).get("provider") or "",
+            config=ctx.user_config,
+        )[0] or turn_route.get("model")
         skip_context_files = self._skip_context_files(platform_key)
         # The session's user computer (gateway/user_device_bridge.py): its tools and prompt block are
         # built into the agent, so turning it on/off or another device attaching rebuilds it.
