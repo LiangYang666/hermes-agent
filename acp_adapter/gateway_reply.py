@@ -17,6 +17,31 @@ def _text(payload):
 
 
 class GatewayReplyMixin:
+    def _auto_edit_diff(self, sid, tool_name, arguments):
+        """Diff for an edit that will run without an approval card.
+
+        Ask mode / sensitive paths get their diff on the approval card and must not repeat it
+        here (upstream 49b28d1646); Accept Edits / Don't Ask auto-approve normal workspace edits
+        with no card at all, so the tool card is the one place the operator sees the change.
+        """
+        if tool_name not in {"write_file", "patch"} or not isinstance(arguments, dict) or not arguments:
+            return None
+        info = (self._snapshots.get(sid) or {}).get("info") or {}
+        policy = str(info.get("edit_approval_policy") or "ask")
+        if policy == "ask":
+            return None
+        cwd = info.get("cwd") if isinstance(info.get("cwd"), str) else None
+        local = str(info.get("terminal_backend") or "local").strip().lower() in {"", "local"}
+        try:
+            from acp_adapter.edit_approval import build_edit_proposal, should_auto_approve_edit
+            proposal = build_edit_proposal(tool_name, arguments, cwd=cwd, local=local)
+            if proposal is None or not should_auto_approve_edit(proposal, policy, cwd):
+                return None
+            return acp.tool_diff_content(path=proposal.path, old_text=proposal.old_text, new_text=proposal.new_text)
+        except Exception:
+            logger.debug("auto-approved edit diff preview unavailable for %s", tool_name, exc_info=True)
+            return None
+
     async def _project_tool(self, kind, sid, editor_id, aid, payload):
         """``tool.start`` / ``tool.complete`` as ACP tool-call updates (#134889 ACP-15)."""
         from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool_args
@@ -32,7 +57,11 @@ class GatewayReplyMixin:
             args = coerce_tool_args(payload.get("args"))
             self._tool_args[(sid, call_id)] = (tool_name, args, aid)
             if self._conn:
-                await self._conn.session_update(session_id=editor_id, update=build_tool_start(call_id, tool_name, args))
+                await self._conn.session_update(
+                    session_id=editor_id,
+                    update=build_tool_start(call_id, tool_name, args,
+                                            edit_content=self._auto_edit_diff(sid, tool_name, args)),
+                )
             return
         name, args, _ = self._tool_args.pop((sid, call_id), (tool_name, {}, aid))
         result = payload.get("result")
