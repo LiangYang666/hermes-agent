@@ -263,6 +263,10 @@ def build_model_state(model: str, provider: str, base_url: str) -> SessionModelS
         context, explicit_only=True, include_unconfigured=False, picker_hints=False,
         canonical_order=True, pricing=False, capabilities=False, refresh=False,
         probe_custom_providers=False, probe_current_custom_provider=False, max_models=ACP_MAX_MODELS_PER_PROVIDER,
+        # Picker response path: read provider catalogs from the disk cache only (they warm in the
+        # background), so a cold or slow upstream can never stall the ACP event pump; missing
+        # entries fall back to curated/current-model rows.
+        non_blocking_catalogs=True,
         # A rate-limited provider is still signed in: keep it visible in the picker (like the
         # CLI/GUI pickers) instead of making the whole provider disappear until re-auth (#172).
         for_picker=True,
