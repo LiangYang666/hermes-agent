@@ -774,26 +774,37 @@ _START_CONTENT_BUILDERS: dict[str, Optional[Callable[[Args], Any]]] = {
 }
 
 
-def build_tool_start(tool_call_id: str, tool_name: str, arguments: Args) -> ToolCallStart:
+def build_tool_start(
+    tool_call_id: str, tool_name: str, arguments: Args, *, edit_content: Any = None,
+) -> ToolCallStart:
     """Create a ToolCallStart event for the given hermes tool invocation.
 
     A malformed argument (e.g. a non-string ``command``/``path`` from a model
     ignoring the schema) must never abort the render — this runs on the live
     tool-progress callback and during history replay — so any failure in the
     title/content/location builders falls back to a minimal valid start event
-    (mirrors ``get_cute_tool_message`` in ``agent/display.py``)."""
+    (mirrors ``get_cute_tool_message`` in ``agent/display.py``).
+
+    ``edit_content`` is an ACP diff block for an edit that runs without an
+    approval card (Accept Edits / Don't Ask, non-sensitive path). It replaces
+    the prose start content so the diff appears exactly once, on the tool card;
+    an edit that will ask still sends no diff here (the approval card owns it)."""
     try:
-        return _build_tool_start(tool_call_id, tool_name, arguments)
+        return _build_tool_start(tool_call_id, tool_name, arguments, edit_content=edit_content)
     except Exception as exc:
         logger.debug("ACP tool-start render failed for %r: %s", tool_name, exc)
         safe_name = tool_name if isinstance(tool_name, str) and tool_name else "tool"
         return acp.start_tool_call(tool_call_id, safe_name, kind=get_tool_kind(safe_name), content=None, locations=[])
 
 
-def _build_tool_start(tool_call_id: str, tool_name: str, arguments: Args) -> ToolCallStart:
+def _build_tool_start(
+    tool_call_id: str, tool_name: str, arguments: Args, *, edit_content: Any = None,
+) -> ToolCallStart:
     """Build the ToolCallStart event (unguarded; see ``build_tool_start``)."""
     raw_input = None
-    if tool_name in _START_CONTENT_BUILDERS:
+    if edit_content is not None:
+        content = [edit_content]
+    elif tool_name in _START_CONTENT_BUILDERS:
         built = builder(arguments) if (builder := _START_CONTENT_BUILDERS[tool_name]) is not None else None
         content = None if built is None else [_text(built) if isinstance(built, str) else built]
     elif tool_name in _POLISHED_TOOLS:
