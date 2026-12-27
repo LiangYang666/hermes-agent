@@ -831,6 +831,35 @@ class ResponsesApiTransport(ProviderTransport):
     # Wire models that 400'd on ``reasoning.context`` this session (the transport is cached per agent).
     _all_turns_rejected: frozenset = frozenset()
     _last_sent_all_turns: bool = False
+    # ``(turn_id, thread_scope, token)`` of the sticky Codex routing token received on the
+    # first response of the current turn. Sticky for the whole turn; a new turn never sees it.
+    _codex_turn_state: Optional[tuple[str, str, str]] = None
+
+    def record_codex_turn_state(self, *, turn_id: Optional[str], scope: Optional[str], token: Optional[str]) -> bool:
+        """Record ``x-codex-turn-state`` for ``(turn_id, thread_scope)`` (first value wins).
+
+        The Codex backend returns this sticky-routing token on the first response of a turn
+        and expects every later request of the SAME turn to replay it unchanged (retries,
+        tool-call continuations). A different turn or logical thread scope must not inherit it.
+        """
+        turn = str(turn_id or "")
+        thread_scope = str(scope or "")
+        value = str(token or "")
+        if not turn or not thread_scope or not value:
+            return False
+        current = getattr(self, "_codex_turn_state", None)
+        if isinstance(current, tuple) and len(current) == 3 and current[:2] == (turn, thread_scope):
+            return False
+        self._codex_turn_state = (turn, thread_scope, value)
+        return True
+
+    def _codex_turn_state_for(self, *, turn_id: Optional[str], scope: Optional[str]) -> Optional[str]:
+        turn = str(turn_id or "")
+        thread_scope = str(scope or "")
+        current = getattr(self, "_codex_turn_state", None)
+        if turn and isinstance(current, tuple) and len(current) == 3 and current[:2] == (turn, thread_scope):
+            return current[2]
+        return None
 
     def reject_all_turns(self, error: Any) -> bool:
         """400 naming ``reasoning.context``/``all_turns`` on a request that carried the opt-in: omit it for that
@@ -1068,16 +1097,33 @@ class ResponsesApiTransport(ProviderTransport):
             kwargs.pop("timeout", None)
 
         if is_codex_backend:
-            # SDK kwarg -> HTTP headers. ``session_id`` = raw physical id (transcript
-            # identity); ``x-client-request-id`` mirrors the body cache key so both agree.
-            # The backend only matches its prompt cache inside one ``session_id``, so sibling
-            # subagents send the scope they share instead of their own id.
-            from agent.prompt_cache_scope import is_sibling_cache_scope
-            header_session_id = _cache_scope if is_sibling_cache_scope(_cache_scope) else session_id
+            # SDK kwarg -> HTTP headers. The ChatGPT Codex subscription backend derives prompt-cache
+            # affinity from the hyphenated ``session-id`` / ``thread-id`` headers (official Codex CLI
+            # shape); an underscore ``session_id`` is dropped by edge proxies and misses the cache.
+            # Values are the rotation-stable logical scope so compression/resume/restart keep one bucket,
+            # and ``x-client-request-id`` follows the thread id as the official HTTP client does.
+            from agent.codex_headers import is_official_codex_base_url
+            thread_id = _bounded_prompt_cache_key(_cache_scope)
             headers = {
-                "session_id": str(header_session_id) if header_session_id else None,
-                "x-client-request-id": kwargs.get("prompt_cache_key") or _bounded_prompt_cache_key(_cache_scope),
+                "session-id": thread_id,
+                "thread-id": thread_id,
+                "x-client-request-id": thread_id,
             }
+            existing_headers = kwargs.get("extra_headers")
+            existing_lower = (
+                {str(name).lower() for name in existing_headers}
+                if isinstance(existing_headers, dict) else set()
+            )
+            if "originator" not in existing_lower:
+                headers["originator"] = (
+                    "hermes-agent" if is_official_codex_base_url(str(params.get("base_url") or ""))
+                    else "codex_cli_rs"
+                )
+            turn_state = self._codex_turn_state_for(
+                turn_id=params.get("turn_id"), scope=thread_id,
+            )
+            if turn_state:
+                headers["x-codex-turn-state"] = turn_state
             headers = {k: v for k, v in headers.items() if v}
             if headers:
                 _merge_extra_headers(kwargs, **headers)

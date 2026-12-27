@@ -9287,8 +9287,10 @@
     }
    ],
    "extra_headers": {
-    "session_id": "wire-snapshot",
-    "x-client-request-id": "pck_f6d11aab44ec88459ba6fe2e"
+    "originator": "hermes-agent",
+    "session-id": "wire-snapshot",
+    "thread-id": "wire-snapshot",
+    "x-client-request-id": "wire-snapshot"
    },
    "include": [
     "reasoning.encrypted_content"
@@ -9366,8 +9368,10 @@
     }
    ],
    "extra_headers": {
-    "session_id": "wire-snapshot",
-    "x-client-request-id": "pck_f6d11aab44ec88459ba6fe2e"
+    "originator": "hermes-agent",
+    "session-id": "wire-snapshot",
+    "thread-id": "wire-snapshot",
+    "x-client-request-id": "wire-snapshot"
    },
    "include": [],
    "input": [
@@ -9441,8 +9445,10 @@
     }
    ],
    "extra_headers": {
-    "session_id": "wire-snapshot",
-    "x-client-request-id": "pck_f6d11aab44ec88459ba6fe2e"
+    "originator": "hermes-agent",
+    "session-id": "wire-snapshot",
+    "thread-id": "wire-snapshot",
+    "x-client-request-id": "wire-snapshot"
    },
    "include": [
     "reasoning.encrypted_content"
