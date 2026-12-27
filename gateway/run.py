@@ -4073,6 +4073,12 @@ def _housekeeping_checkpoint_prune() -> None:
     auto_prune_from_config()
 
 
+def _housekeeping_codex_quota_probe() -> None:
+    """Probe quota-cooling Codex pool rows so an early reopen is noticed without request traffic (#172)."""
+    from agent.codex_quota_watch import probe_cooling_codex_quota
+    probe_cooling_codex_quota()
+
+
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its own bots or, on platforms it doesn't own,
     through the primary's routed native bots or the shared Relay."""
@@ -4134,6 +4140,10 @@ def _start_gateway_housekeeping(
     chores += [
         # Per served profile: each has its own skills tree, curator state, Nous login and state.db.
         (60, "Curator tick", profile_scoped_chore(runner, lambda: _housekeeping_curator(idle_fence))),
+        # A quota-cooling Codex subscription can reopen early (plan upgrade / redeemed reset); probe
+        # it on a timer so recovery does not depend on a request arriving first (#172).
+        (5, "Codex quota re-open probe", profile_scoped_chore(
+            runner, lambda: _housekeeping_codex_quota_probe())),
         (60, "state.db maintenance tick", profile_scoped_chore(
             runner,
             # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
