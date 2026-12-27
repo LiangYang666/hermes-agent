@@ -1465,6 +1465,38 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # Claim the delta sink for THIS attempt; a newer attempt supersedes this token.
         writer_token["value"] = claim_stream_writer(agent)
         writer_token["raw_stream"] = _raw_stream
+        # The Codex backend returns its sticky-routing token on the first response of a turn;
+        # replay it unchanged on every later request of the same turn (retries / tool continuations).
+        response = getattr(_raw_stream, "response", None)
+        headers = getattr(response, "headers", None)
+        turn_state = None
+        if headers is not None:
+            try:
+                turn_state = headers.get("x-codex-turn-state")
+            except Exception:
+                turn_state = None
+            if turn_state is None and isinstance(headers, dict):
+                turn_state = next(
+                    (value for name, value in headers.items() if str(name).lower() == "x-codex-turn-state"),
+                    None,
+                )
+        if turn_state:
+            extra = api_kwargs.get("extra_headers") if isinstance(api_kwargs, dict) else None
+            scope = None
+            if isinstance(extra, dict):
+                scope = extra.get("thread-id")
+                if scope is None:
+                    scope = next(
+                        (value for name, value in extra.items() if str(name).lower() == "thread-id"),
+                        None,
+                    )
+            get_transport_fn = getattr(agent, "_get_transport", None)
+            transport = get_transport_fn() if callable(get_transport_fn) else None
+            record = getattr(transport, "record_codex_turn_state", None)
+            if callable(record) and record(
+                turn_id=getattr(agent, "_current_turn_id", None), scope=scope, token=turn_state,
+            ) and isinstance(extra, dict):
+                extra["x-codex-turn-state"] = str(turn_state)
         logger.debug("Codex stream opened (attempt=%s/%s, model=%s)",
             attempt + 1, max_stream_retries + 1, model)
 
