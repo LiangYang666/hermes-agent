@@ -2081,17 +2081,24 @@ def _resolve_runtime_agent_kwargs(target_model: Optional[str] = None) -> dict:
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
     ``resolve_runtime_with_fallback`` (the gateway keeps no resolver loop of its own). ``target_model``: a provider-less override's."""
+    from gateway.model_default_decode import normalize_model_block
     from hermes_cli.runtime_provider import (
-        resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
+        frozen_runtime_config, resolve_runtime_with_fallback, format_runtime_provider_error, _get_model_config)
 
     # Capture primary provider/model from config before the try block so we
     # can include it in the fallback notice if the primary fails (#74349).
+    config, decoded_model, decoded_provider = normalize_model_block(_load_gateway_config())
     _model_cfg = _get_model_config()
-    _primary_model = (target_model or _model_cfg.get("default") or "").strip()
-    _primary_provider = (_model_cfg.get("provider") or "").strip()
+    _primary_model = (target_model or decoded_model or _model_cfg.get("default") or "").strip()
+    _primary_provider = (decoded_provider or _model_cfg.get("provider") or "").strip()
+    requested = _primary_provider if _primary_provider and _primary_provider.lower() != "auto" else None
 
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config(), target_model=_primary_model or None)
+        # Resolve against the decoded snapshot: a qualified model.default that wins over a stale
+        # model.provider must also be judged without that old provider's endpoint keys.
+        with frozen_runtime_config(config):
+            runtime, fallback_entry = resolve_runtime_with_fallback(
+                config, requested=requested, target_model=_primary_model or None)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
@@ -2668,11 +2675,17 @@ def _resolve_gateway_model(config: dict | None = None) -> str:
     """The profile's model when nothing else names one: config.yaml (single source of truth), else the
     claimed welcome trial's. Temporary AIAgents (e.g. /compress) otherwise use the hardcoded default,
     which fails under openai-codex."""
+    from gateway.model_default_decode import decode_model_default
     from hermes_cli.anon_auth import trial_model
-    model_cfg = (config if config is not None else _load_gateway_config()).get("model", {})
+    config = config if config is not None else _load_gateway_config()
+    model_cfg = config.get("model", {})
+    provider = ""
     if isinstance(model_cfg, dict):
+        provider = str(model_cfg.get("provider") or "")
         model_cfg = model_cfg.get("default") or model_cfg.get("model")
-    return (model_cfg if isinstance(model_cfg, str) else "") or trial_model()
+    raw = model_cfg if isinstance(model_cfg, str) else ""
+    model, _ = decode_model_default(raw, provider, config=config)
+    return model or trial_model()
 
 
 def _channel_override_lookup_keys(

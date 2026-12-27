@@ -485,6 +485,12 @@ def present_sections(config):
     # A scalar ``model: <id>`` (a form every classic loader accepts) is the mapping's ``default``.
     if isinstance(config.get('model'), str):
         config['model'] = {'default': config['model']} if config['model'].strip() else {}
+    # A profile default may legally be qualified (`provider:model`).  Decode it here so every
+    # policy consumer (effective/route_runtime/_build_fresh_agent) sees the bare model id and the
+    # provider that actually serves it — trust-the-prefix, with a warning when model.provider
+    # contradicts the prefix.
+    from gateway.model_default_decode import normalize_model_block
+    config, _, _ = normalize_model_block(config)
     return config
 
 
