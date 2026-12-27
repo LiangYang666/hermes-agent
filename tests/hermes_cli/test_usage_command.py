@@ -20,6 +20,7 @@ _SNAPSHOT = AccountUsageSnapshot(
         AccountUsageWindow(label="Weekly", used_percent=12.5, reset_at=None),
     ),
     details=("You have 1 reset banked - use /usage reset to activate",),
+    reset_credits=1,
 )
 
 
@@ -52,7 +53,10 @@ def test_hermes_usage_json_is_one_stable_document(capsys):
         {"label": "Weekly", "used_percent": 12.5, "resets_at": None, "detail": None},
     ]
     assert doc["details"] == ["You have 1 reset banked - use /usage reset to activate"]
-    assert set(doc) == {"provider", "source", "title", "plan", "fetched_at", "windows", "details", "unavailable_reason"}
+    assert doc["reset_credits"] == 1
+    assert doc["balance"] is None
+    assert set(doc) == {"provider", "source", "title", "plan", "fetched_at", "windows", "details", "unavailable_reason",
+                        "reset_credits", "balance"}
 
 
 def test_hermes_usage_without_credential_exits_nonzero_with_one_stderr_line(capsys):
@@ -61,6 +65,23 @@ def test_hermes_usage_without_credential_exits_nonzero_with_one_stderr_line(caps
     out, err = capsys.readouterr()
     assert out == ""
     assert err.count("\n") == 1 and "openai-codex" in err
+
+
+def test_hermes_usage_json_carries_structured_balance(capsys):
+    """DeepSeek's balance rides the same document as a structured field for Studio/scripts."""
+    snapshot = AccountUsageSnapshot(
+        provider="deepseek", source="balance_api", fetched_at=datetime(2026, 12, 27, 8, 0, tzinfo=UTC),
+        title="DeepSeek balance", details=("Balance: CNY 33.12 (granted 0.00, topped up 33.12)",),
+        balance={"available": True, "entries": [{
+            "currency": "CNY", "total_balance": "33.12", "granted_balance": "0.00", "topped_up_balance": "33.12",
+        }]},
+    )
+    assert _run(["usage", "--json", "--provider", "deepseek"], lambda provider, **kw: snapshot) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["provider"] == "deepseek" and doc["source"] == "balance_api"
+    assert doc["windows"] == [] and doc["reset_credits"] is None
+    assert doc["balance"]["available"] is True
+    assert doc["balance"]["entries"][0]["total_balance"] == "33.12"
 
 
 def test_hermes_usage_names_and_logs_the_http_status_of_a_rejected_fetch(capsys, caplog, monkeypatch):

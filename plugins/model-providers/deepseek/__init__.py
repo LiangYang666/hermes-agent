@@ -8,6 +8,7 @@ Retired ``deepseek-chat``/``deepseek-reasoner`` IDs are remapped in
 ``hermes_cli.model_normalize`` before reaching here.
 """
 
+from datetime import UTC, datetime
 from typing import Any
 
 from agent.reasoning_effort import DEEPSEEK_V4_EFFORTS, DEEPSEEK_V4_OVERRIDES, thinking_toggle_extras
@@ -22,8 +23,81 @@ from providers.base import ProviderProfile
 _THINKING_CAPABLE_IDS: frozenset[str] = frozenset({"deepseek-flash"})
 
 
+def _balance_url(base_url: str | None) -> str:
+    """DeepSeek's account balance lives at the API root, not under /v1 (or /anthropic)."""
+    root = (base_url or "https://api.deepseek.com").strip().rstrip("/")
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("/v1", "/beta", "/anthropic"):
+            if root.endswith(suffix):
+                root = root[: -len(suffix)].rstrip("/")
+                changed = True
+                break
+    return f"{root}/user/balance"
+
+
 class DeepSeekProfile(ProviderProfile):
     """DeepSeek — extra_body.thinking + top-level reasoning_effort."""
+
+    def account_usage_policy(self):
+        # The hidden balance endpoint is read only when a caller explicitly asks for usage
+        # (`hermes usage --provider deepseek`, Studio's account-usage endpoint). It reports no
+        # plan windows, so automatic catalog reads / picker gauges must leave DeepSeek untouched
+        # rather than showing a forever-pending chip.
+        return {"fetch_mode": "explicit"}
+
+    def fetch_account_usage(self, *, base_url: str | None = None, api_key: str | None = None):
+        """Prepaid balance for /usage via ``GET /user/balance`` (DeepSeek has no plan windows)."""
+        import httpx
+
+        from agent.account_usage import AccountUsageSnapshot
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        if api_key is not None and not isinstance(api_key, str):
+            return None
+        runtime = resolve_runtime_provider(requested=self.name, explicit_base_url=base_url, explicit_api_key=api_key)
+        token = runtime.get("api_key")
+        token = token.strip() if isinstance(token, str) else ""
+        if not token:
+            return None
+        with httpx.Client(timeout=10.0) as client:
+            response = client.get(
+                _balance_url(runtime.get("base_url") or base_url),
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            )
+            response.raise_for_status()
+        payload = response.json() or {}
+        entries: list[dict[str, str]] = []
+        for raw in payload.get("balance_infos") or []:
+            if not isinstance(raw, dict):
+                continue
+            currency = str(raw.get("currency") or "").strip()
+            if not currency:
+                continue
+            entries.append({
+                "currency": currency,
+                "total_balance": str(raw.get("total_balance") or "0"),
+                "granted_balance": str(raw.get("granted_balance") or "0"),
+                "topped_up_balance": str(raw.get("topped_up_balance") or "0"),
+            })
+        available = bool(payload.get("is_available"))
+        balance = {"available": available, "entries": entries}
+        details = [
+            f"Balance: {entry['currency']} {entry['total_balance']} "
+            f"(granted {entry['granted_balance']}, topped up {entry['topped_up_balance']})"
+            for entry in entries
+        ]
+        if not available and details:
+            details.append("Balance is not available for API calls")
+        return AccountUsageSnapshot(
+            provider=self.name,
+            source="balance_api",
+            fetched_at=datetime.now(UTC),
+            title="DeepSeek balance",
+            details=tuple(details),
+            balance=balance,
+        )
 
     def build_api_kwargs_extras(
         self, *, reasoning_config: dict | None = None, model: str | None = None, **context

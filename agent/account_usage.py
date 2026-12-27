@@ -103,6 +103,14 @@ class AccountUsageSnapshot:
     # Each model's share of the usage so far (persistent pooled allowances): proportions of one
     # allowance, never per-model windows or caps.
     model_shares: tuple[tuple[str, float], ...] = ()
+    # Banked reset credits reported by the provider (Codex's rate_limit_reset_credits). None when
+    # the provider does not report the field; 0 is a real "nothing banked".
+    reset_credits: Optional[int] = None
+    # Structured prepaid balance for providers that report one (DeepSeek):
+    #   {"available": bool, "entries": [{"currency", "total_balance", "granted_balance",
+    #                                     "topped_up_balance"}, ...]}
+    # None for providers whose usage is expressed only as windows/credits.
+    balance: Optional[dict[str, Any]] = None
 
     @property
     def available(self) -> bool:
@@ -160,7 +168,7 @@ def _reset_phrase(dt: Optional[datetime]) -> str:
         return f"resets {_format_reset(dt)}"
 
 
-_POLICY_FETCH_MODES = ("background", "on_demand")
+_POLICY_FETCH_MODES = ("background", "on_demand", "explicit")
 _POLICY_DISPLAY_MODES = ("low_only", "persistent")
 UNAVAILABLE_USAGE_TEXT = "Usage temporarily unavailable"
 
@@ -531,6 +539,8 @@ def _fetch_codex_account_usage_impl(
     rate_limit = payload.get("rate_limit") or {}
     windows = _usage_windows(rate_limit, _codex_window_labels(rate_limit), "used_percent", "reset_at")
     details: list[str] = []
+    reset_credits_raw = (payload.get("rate_limit_reset_credits") or {}).get("available_count")
+    reset_credits = int(reset_credits_raw) if _is_num(reset_credits_raw) else None
     count = _codex_banked_resets(payload)
     if count > 0:
         details.append(f"You have {count} reset{_plural(count)} banked - use /usage reset to activate")
@@ -540,7 +550,7 @@ def _fetch_codex_account_usage_impl(
     elif credits.get("has_credits") and credits.get("unlimited"):
         details.append("Credits balance: unlimited")
     return _snapshot("openai-codex", "usage_api", windows, details, plan=_title_case_slug(payload.get("plan_type")),
-                     identity=_codex_snapshot_identity(token), raw=payload)
+                     identity=_codex_snapshot_identity(token), raw=payload, reset_credits=reset_credits)
 
 
 def _codex_snapshot_identity(token: str) -> Optional[str]:
