@@ -263,6 +263,9 @@ def build_model_state(model: str, provider: str, base_url: str) -> SessionModelS
         context, explicit_only=True, include_unconfigured=False, picker_hints=False,
         canonical_order=True, pricing=False, capabilities=False, refresh=False,
         probe_custom_providers=False, probe_current_custom_provider=False, max_models=ACP_MAX_MODELS_PER_PROVIDER,
+        # A rate-limited provider is still signed in: keep it visible in the picker (like the
+        # CLI/GUI pickers) instead of making the whole provider disappear until re-auth (#172).
+        for_picker=True,
     )
 
     named_catalogs = _named_custom_provider_catalogs()
