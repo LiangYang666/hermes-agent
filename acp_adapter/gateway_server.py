@@ -1600,9 +1600,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     self._snapshots[sid]["_pending_watermark"] = (event.get("replay_epoch"), event.get("seq", 0))
                     self._changed.notify_all()
         await self._project_title(sid, editor_id, payload.get("title"))
-        await self._project_mode(sid, editor_id, payload)
+        await self._project_mode(sid, editor_id, payload, defer_config=True)
 
-    async def _project_mode(self, sid, editor_id, payload, client=None):
+    async def _project_mode(self, sid, editor_id, payload, client=None, *, defer_config=False):
         """Another surface's ``edit_policy`` change (its ``session.info``) as ``current_mode_update``."""
         from acp_adapter.modes import EDIT_APPROVAL_POLICY_TO_MODE
         mode = EDIT_APPROVAL_POLICY_TO_MODE.get(payload.get("edit_approval_policy"))
@@ -1613,20 +1613,36 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 from acp.schema import CurrentModeUpdate  # ``acp`` does not re-export ``update_current_mode``
                 await self._conn.session_update(session_id=editor_id, update=CurrentModeUpdate(
                     session_update="current_mode_update", current_mode_id=mode))
-        await self._project_config(sid, editor_id, payload, client=client)
+        if defer_config:
+            self._schedule_config_projection(sid, editor_id, payload, client=client)
+        else:
+            await self._project_config(sid, editor_id, payload, client=client)
+
+    def _schedule_config_projection(self, sid, editor_id, payload, client=None):
+        """Run the picker projection off the event pump: a cold model catalog can be slow."""
+        task = asyncio.create_task(self._run_config_projection(sid, editor_id, payload, client=client))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _run_config_projection(self, sid, editor_id, payload, client=None):
+        try:
+            await self._project_config(sid, editor_id, payload, client=client)
+        except Exception:
+            # Boundary: a background picker refresh must never kill the pump or escape unobserved.
+            logger.warning("ACP background config projection failed session=%s", sid, exc_info=True)
 
     async def _project_config(self, sid, editor_id, payload, client=None):
         """Zed draws its pickers only from ``configOptions`` once an agent sends them (it then ignores
         ``current_mode_update``), so a mode, model, effort or tier change from another surface resends
         the full list. A partial ``session.info`` keeps what it omits."""
         from acp_adapter.gateway_session_meta import current_mode, model_state, session_config_options
-        fields = ("model", "provider", "reasoning_effort")
-        if not any(key in payload for key in (*fields, "edit_approval_policy", "service_tier")):
+        fields = ("model", "provider", "reasoning_effort", "service_tier")
+        if not any(key in payload for key in (*fields, "edit_approval_policy")):
             return
         seen = self._configs.get(sid)
         shown = {**(seen or {}), **{key: payload[key] for key in fields if key in payload},
                  "mode": self._modes.get(sid) or current_mode(payload)}
-        if seen == shown and "service_tier" not in payload:
+        if seen == shown:
             return  # an equal observation must not take over from a build still running for it
         self._configs[sid] = shown
         # Seeded silently like the mode: the attach's reply carries the options.
