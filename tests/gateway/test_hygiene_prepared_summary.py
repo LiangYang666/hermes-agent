@@ -55,7 +55,9 @@ def _run_hygiene(live, hygiene_cc, msgs) -> list:
 def test_hygiene_splices_the_live_agents_prepared_summary(pass_state):
     live_cc, hygiene_cc = _compressor(), _compressor()
     live_cc.last_prompt_tokens = 19500
-    live = SimpleNamespace(context_compressor=live_cc, compression_enabled=True, api_mode="chat_completions")
+    live = SimpleNamespace(
+        context_compressor=live_cc, compression_enabled=True, api_mode="chat_completions", max_tokens=8192,
+    )
     msgs = _messages(30)
     if pass_state == "running":
         live_cc.gate = threading.Event()

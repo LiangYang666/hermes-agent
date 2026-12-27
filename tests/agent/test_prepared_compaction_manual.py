@@ -57,6 +57,8 @@ def test_plain_manual_compress_splices_the_prepared_summary(tmp_path, monkeypatc
                             quiet_mode=True, session_db=db, persistence=db, session_id="sid", skip_context_files=True,
                             skip_memory=True)
         agent._compression_feasibility_checked = True
+        # Explicit output cap: background preparation needs a known reserve and window.
+        agent.max_tokens = 8192
         cc = agent.context_compressor
         cc.prepared_compaction = cc.prepared_compaction or PreparedCompaction()
         cc.last_prompt_tokens = cc.threshold_tokens - 1

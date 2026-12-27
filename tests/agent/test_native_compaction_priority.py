@@ -31,7 +31,7 @@ def _codex_agent(**over):
         codex_responses_native_compaction=True, codex_responses_compact_threshold=None,
         compression_enabled=True, compression_checkpoint_required=False,
         _native_compaction_rejected=False, _codex_reasoning_replay_enabled=True,
-        context_compressor=compressor, tools=None, max_tokens=None, session_id="s1",
+        context_compressor=compressor, tools=None, max_tokens=24_000, session_id="s1",
         _clear_context_overflow_warn=lambda: None,
         _safe_print=lambda *_a: None,
         _compress_context=MagicMock(return_value=([{"role": "user", "content": "compressed"}], "system")),
@@ -99,6 +99,15 @@ def test_below_native_threshold_and_unknown_window_fail_closed():
     assert not native_compaction_safe_for_next_request(
         _codex_agent(compressor_over={"context_length": None}), request_tokens=240_016, messages=_HISTORY)
     assert not native_compaction_safe_for_next_request(_codex_agent(), request_tokens=None, messages=None)
+
+
+def test_unknown_output_reserve_is_not_treated_as_zero():
+    # #178: an unknown reserve must never degrade to "reserves nothing"; the policy fails
+    # closed to local recovery unless the budget is provably known.
+    agent = _codex_agent(max_tokens=None)
+    with patch("agent.models_dev.get_model_capabilities", return_value=None):
+        assert not native_compaction_safe_for_next_request(
+            agent, request_tokens=240_016, messages=_HISTORY)
 
 
 def test_messages_estimate_used_when_no_request_tokens():

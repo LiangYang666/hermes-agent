@@ -60,7 +60,6 @@ from typing import Any, Callable, Optional
 
 from agent.conversation_compression_deadline import CompressionClock, request_exceeds_model_window
 from agent.model_metadata import estimate_messages_tokens_rough
-from agent.native_compaction import native_compaction_enabled
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PREPARED_SUMMARY_MODEL_CONFIG_KEY
 
@@ -549,6 +548,14 @@ class PreparedCompaction:
             and not pending.cancelled.is_set()
         )
 
+    def has_ready_candidate(self) -> bool:
+        """True when a completed prepared summary is waiting to be spliced by the next
+        compaction (no model call needed; the splice is the synchronous path)."""
+        if self._needs_provider_context:
+            return False
+        with self._lock:
+            return self._entry is not None
+
     def matching_running_pass(
         self, messages: list[dict[str, Any]], session_id: str, start: int,
     ) -> Optional[_PendingPass]:
@@ -677,12 +684,12 @@ class PreparedCompaction:
             return None, _Miss("pass_failed_while_waiting", "running pass failed")
         return entry, None
 
-    def _blocked(self, agent: Any, compressor: Any, origin: str) -> bool:
+    def _blocked(self, agent: Any, compressor: Any, origin: str, *, tokens: Any = None,
+                 messages: Optional[list[dict[str, Any]]] = None) -> bool:
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
             getattr(agent, "api_mode", None) == "codex_app_server"
-            or native_compaction_enabled(agent)
             or getattr(compressor, "_micro_compact_enabled", False)
         ):
             return True  # another path owns compaction, or history is rewritten every turn
@@ -694,22 +701,43 @@ class PreparedCompaction:
             or getattr(getattr(compressor, "_refill_watch", None), "tripped", False)
         ):
             return True  # no real usage yet, summary model benched, or rapid-refill pause active
-        tokens = compressor.last_prompt_tokens
-        band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
-        if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
-            return True
         now = time.monotonic()
-        return now < compressor._summary_failure_cooldown_until or now < self._retry_after
+        if now < compressor._summary_failure_cooldown_until or now < self._retry_after:
+            return True
+        # One policy decides whether preparing a summary is useful for this request: native or
+        # "none" (below band, in flight, already named) takes precedence, while a background
+        # pass may prepare for a request that will need a synchronous splice next (the sync
+        # path then takes/waites on this same pass instead of paying twice).
+        from agent.compaction_policy import BACKGROUND, SYNC, decide_for_agent
+
+        if tokens is None:
+            tokens = compressor.last_prompt_tokens
+        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+            return True
+        if compressor.threshold_tokens <= 0:
+            return True
+        band_floor = max(1, int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO)))
+        decision = decide_for_agent(
+            agent, estimate=tokens, messages=messages, local_threshold=band_floor,
+        )
+        # "unprovable_headroom" (unknown window/reserve) is conservative: no speculative pass.
+        # Forced/overflow/rejected/over-budget sync means the next request will need a summary,
+        # so preparing one ahead is useful (the sync path then takes/waits on this same pass).
+        allowed = decision.action == BACKGROUND or (
+            decision.action == SYNC and decision.reason != "unprovable_headroom"
+        )
+        return not allowed
 
     def maybe_prepare(
-        self, agent: Any, compressor: Any, messages: list[dict[str, Any]], origin: str,
+        self, agent: Any, compressor: Any, messages: list[dict[str, Any]], origin: str, *,
+        estimate: Any = None,
     ) -> Optional[threading.Thread]:
         """Start the pass when the next compaction is near and none ran yet; returns the started thread.
         Never raises."""
         token: Optional[_PendingPass] = None
         try:
             self._count_unspliced()
-            if self._blocked(agent, compressor, origin):
+            if self._blocked(agent, compressor, origin, tokens=estimate, messages=messages):
                 return None
             self.restore(compressor)
             if self._restored_unchecked:
@@ -914,7 +942,9 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
             wait_seconds=prepared.waited, origin=_origin(prepared))
 
 
-def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) -> Optional[threading.Thread]:
+def maybe_prepare(
+    agent: Any, messages: list[dict[str, Any]], *, origin: str, estimate: Any = None,
+) -> Optional[threading.Thread]:
     """Turn-loop hook; a no-op unless ``compression.prepare_ahead`` gave the compressor state."""
     compressor = getattr(agent, "context_compressor", None)
     state = getattr(compressor, "prepared_compaction", None)
@@ -922,4 +952,6 @@ def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) ->
         return None
     if callable(adopt := getattr(compressor, "adopt_main_credential", None)):
         adopt(agent)  # the worker copy summarizes with the key the agent sends now (#138469)
-    return state.maybe_prepare(agent, compressor, messages, origin)
+    if estimate is None:
+        return state.maybe_prepare(agent, compressor, messages, origin)
+    return state.maybe_prepare(agent, compressor, messages, origin, estimate=estimate)

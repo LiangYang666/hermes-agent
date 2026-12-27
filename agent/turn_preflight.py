@@ -99,20 +99,86 @@ def run_preflight_compression(
     _compression_cooldown = getattr(
         compressor, "get_active_compression_failure_cooldown", lambda: None
     )()
+    # A one-shot forced preflight (raised by the final pre-send check when the real payload
+    # needs synchronous recovery) gets the same bypasses as provider-overflow recovery.
+    _forced_escalation = bool(getattr(agent, "_force_preflight_compaction", False))
+    if _forced_escalation:
+        try:
+            agent._force_preflight_compaction = False
+        except Exception:
+            pass
+    _forceful = provider_overflow_preflight or _forced_escalation
+    from agent.compaction_policy import (
+        BACKGROUND, NATIVE, background_available, background_candidate_ready, decide_for_agent,
+    )
+
+    _policy_decision = None
+
+    def _policy_owns_sync() -> bool:
+        """False when the shared policy already handled this check (native/background/none)."""
+        nonlocal _policy_decision
+
+        try:
+            _policy_decision = decide_for_agent(
+                agent, estimate=request_pressure_tokens, messages=v.messages,
+                force=_forced_escalation, provider_overflow=provider_overflow_preflight,
+            )
+        except Exception:
+            logger.debug("Compaction policy evaluation failed; keeping synchronous recovery", exc_info=True)
+            return True
+        action = _policy_decision.action
+        if action == BACKGROUND and background_available(agent):
+            if background_candidate_ready(agent):
+                # A finished pass waits to be spliced: the synchronous path needs no model call.
+                return True
+            from agent.prepared_compaction import maybe_prepare
+
+            maybe_prepare(agent, v.messages, origin="pre_dispatch", estimate=request_pressure_tokens)
+            logger.info(
+                "Pre-API compression deferred to background compaction (%s) (~%s tokens, window %s, session %s)",
+                _policy_decision.reason, f"{request_pressure_tokens:,}",
+                f"{getattr(compressor, 'context_length', None)}",
+                getattr(agent, "session_id", None) or "none",
+            )
+            return False
+        if action == "none":
+            if _policy_decision.reason == "in_flight":
+                # A pass is already running: the sync path below defers if the request fits,
+                # else takes/waits on that same pass instead of starting a second summary.
+                return True
+            logger.info(
+                "Pre-API compression skipped (%s: %s) (~%s tokens, window %s, session %s)",
+                action, _policy_decision.reason, f"{request_pressure_tokens:,}",
+                f"{getattr(compressor, 'context_length', None)}",
+                getattr(agent, "session_id", None) or "none",
+            )
+            return False
+        if action == NATIVE:
+            logger.info(
+                "Pre-API compression skipped (%s: %s) (~%s tokens, window %s, session %s)",
+                action, _policy_decision.reason, f"{request_pressure_tokens:,}",
+                f"{getattr(compressor, 'context_length', None)}",
+                getattr(agent, "session_id", None) or "none",
+            )
+            return False
+        # sync, or background without the async mechanism: the blocking pass is the only path.
+        return True
+
     if (
         _eligible
         and not _review_fork_first_request_pending(agent)
-        and (not v._preflight_compression_blocked or provider_overflow_preflight)
-        and (not defer_preflight(request_pressure_tokens) or provider_overflow_preflight)
-        and not _compression_cooldown
+        and (not v._preflight_compression_blocked or _forceful)
+        and (not defer_preflight(request_pressure_tokens) or _forceful)
+        and (not _compression_cooldown or _forceful)
         and (
             compressor.should_compress(request_pressure_tokens, ignore_cooldown=True)
-            if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
+            if _forceful and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
             else compressor.should_compress(request_pressure_tokens)
         )
         and not defer_for_running_prepared(
-            agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight
+            agent, v.messages, request_pressure_tokens, provider_overflow=_forceful
         )
+        and _policy_owns_sync()
     ):
         # Managed local runtime: grow the context window before compressing (last
         # resort). Only for a llamacpp provider at the supervised base_url.
@@ -167,7 +233,7 @@ def run_preflight_compression(
             v.messages, v.active_system_prompt = agent._compress_context(
                 v.messages, system_message, approx_tokens=request_pressure_tokens,
                 task_id=effective_task_id, trigger="pre_api",
-                **({"bypass_cooldown": True} if provider_overflow_preflight else {}),
+                **({"bypass_cooldown": True} if _forceful else {}),
             )
             if is_interrupt_requested(agent):
                 # Stop wins: a pass cut short by Stop proves nothing (even if a timeout raced
@@ -349,21 +415,32 @@ def compress_after_tool_results(
     ):
         if defer_for_running_prepared(agent, messages, _real_tokens):
             return _verdict(False)
-        from agent.native_compaction import native_compaction_safe_for_next_request
-        if native_compaction_safe_for_next_request(
-            agent, request_tokens=_real_tokens, messages=messages,
-            system_prompt=active_system_prompt or "", tools=getattr(agent, "tools", None) or None,
-        ):
+        from agent.compaction_policy import (
+            BACKGROUND, NATIVE, background_available, background_candidate_ready, decide_for_agent,
+        )
+
+        _decision = decide_for_agent(agent, estimate=_real_tokens, messages=messages)
+        if _decision.action == NATIVE:
             # Over the local trigger, but the next request is proven safe and carries
             # context_management: give server-side compaction its turn instead of a
             # multi-minute local llm_summary (#168). Unsafe/unavailable falls through.
             logger.info(
-                "Post-tool compression deferred to native Responses compaction "
+                "Post-tool compression deferred to native Responses compaction (%s) "
                 "(~%s tokens, window %s, session %s)",
-                f"{_real_tokens:,}", f"{getattr(_compressor, 'context_length', None)}",
+                _decision.reason, f"{_real_tokens:,}", f"{getattr(_compressor, 'context_length', None)}",
                 getattr(agent, "session_id", None) or "none",
             )
             return _verdict(False)
+        if _decision.action == "none" and _decision.reason != "in_flight":
+            return _verdict(False)
+        if _decision.action == BACKGROUND and background_available(agent):
+            if background_candidate_ready(agent):
+                pass  # a ready candidate splices synchronously with no model call
+            else:
+                from agent.prepared_compaction import maybe_prepare
+
+                maybe_prepare(agent, messages, origin="tool-batch", estimate=_real_tokens)
+                return _verdict(False)
         agent._deferred_prepared_pass = None
         compression_attempts += 1
         # Compression is running: reset blocked-overflow warning dedup so a

@@ -188,3 +188,21 @@ def maybe_adopt_external_compaction(
     return ExternalCompactionAdoption(
         messages=messages, current_turn_user_idx=new_anchor_idx, summary_row_id=int(marker.row_id)
     )
+
+
+def adopt_committed_summary(
+    agent: Any, messages: list, current_turn_user_idx: Any
+) -> Optional[ExternalCompactionAdoption]:
+    """Second adoption trigger: this agent's named commit is missing from the live snapshot.
+
+    ``maybe_adopt_external_compaction`` keys on the store's newest active summary; this also
+    reads the in-memory ``CompactionCommit`` record (identity + conversation revision) so a
+    commit adopted by a sibling path or after a reload is still applied exactly once.
+    """
+    from agent.compaction_policy import commit_needs_adoption
+
+    if not isinstance(messages, list) or not messages:
+        return None
+    if not commit_needs_adoption(agent, messages):
+        return None
+    return maybe_adopt_external_compaction(agent, messages, current_turn_user_idx)

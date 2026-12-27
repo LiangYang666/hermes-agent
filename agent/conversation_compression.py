@@ -4148,6 +4148,9 @@ def compress_context(
             return messages, _existing_system_prompt(agent, system_message)
         request_state = RequestState(agent)
         new_system_prompt = _rebuild_system_prompt_at_boundary(agent, system_message, request_state.tool_refresh)
+        from agent.compaction_policy import history_key_for as _history_key_for
+
+        _pre_commit_history_key = _history_key_for(messages_before_compression or messages)
         commit = _commit_compaction(
             agent, messages, compressed, in_place=in_place, lease=lease, new_system_prompt=new_system_prompt,
             tail_tagged_ids=tail_tagged_ids, compressed_user_turn_outcome=compressed_user_turn_outcome,
@@ -4177,6 +4180,13 @@ def compress_context(
         lifecycle.commit_status = (
             "committed" if split_status in {"not_applicable", "in_place_committed", "rotated_committed"} else "aborted"
         )
+        if lifecycle.commit_status == "committed":
+            # Name the durable summary for the policy, turn adoption and resume revision checks.
+            from agent.compaction_policy import record_compaction_commit
+
+            record_compaction_commit(
+                agent, trigger=trigger, history_key_before=_pre_commit_history_key,
+            )
         # A rewrite that survived a later bookkeeping failure is still what the model sees: count it as saved.
         rewritten = commit.compacted_in_place or compressed is not messages
         lifecycle.history_kept = bool(rewritten or lifecycle.commit_status == "committed")

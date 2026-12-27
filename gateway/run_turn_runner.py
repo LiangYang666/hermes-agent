@@ -1104,6 +1104,19 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent_history, observed_group_context = _build_gateway_agent_history(
             ctx.history, channel_prompt=ctx.channel_prompt, inject_timestamps=_message_timestamps_enabled(ctx.user_config),
         )
+        # Resume/load revision check: never restore a snapshot older than the store's newest
+        # committed summary (e.g. the persisted transcript rows raced a background commit).
+        from agent.compaction_policy import (
+            cached_snapshot_predates_summary, reload_history_if_predates_summary,
+        )
+        _reloaded = reload_history_if_predates_summary(agent, agent_history)
+        if _reloaded:
+            logger.info(
+                "Resume history predated the store's newest committed summary (session %s); reloading",
+                ctx.session_key,
+            )
+            agent_history = canonicalize_replay_history(_reloaded)
+            observed_group_context = None
         # FTS write-corruption guard: if persistence failed silently the reloaded transcript is stale
         # while the SAME cached agent still holds the live conversation (same-session amnesia). Only
         # for a reused agent bound to this exact session_id.
@@ -1111,6 +1124,17 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # #50502.
         if reused_cached_agent and getattr(agent, "session_id", None) == ctx.session_id:
             selected = _select_cached_agent_history(agent_history, getattr(agent, "_session_messages", None))
+            if selected is not agent_history and cached_snapshot_predates_summary(
+                agent, selected, agent_history
+            ):
+                # The persisted snapshot carries the newer committed summary; an older live
+                # snapshot must not overwrite it (resume revision check).
+                logger.warning(
+                    "Cached agent history predates the newest committed summary for session %s; "
+                    "using the persisted compacted transcript",
+                    ctx.session_key,
+                )
+                selected = agent_history
             # Consecutive lagging turns per session (cleared on /new): one lag is a blip, a streak
             # is the #114266 write outage and must escalate past a repeating WARNING.
             streaks = getattr(self._runner, "_transcript_lag_streaks", None)

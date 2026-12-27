@@ -99,7 +99,9 @@ def _grow(msgs: list, n: int, size: int = 1200, tag: str = "new") -> list:
 
 def _agent(cc, tokens: int = 19500):
     cc.last_prompt_tokens = tokens
-    return SimpleNamespace(context_compressor=cc, compression_enabled=True, api_mode="chat_completions")
+    # A known output reserve keeps the request provably within its window; an unknown
+    # reserve is conservatively treated as unsafe for background preparation (#178).
+    return SimpleNamespace(context_compressor=cc, compression_enabled=True, api_mode="chat_completions", max_tokens=8192)
 
 
 def _prepare(cc, msgs, tokens: int = 19500):
@@ -172,7 +174,7 @@ def test_pass_leaves_live_transcript_and_compressor_untouched():
     lambda a, cc: setattr(a, "compression_enabled", False),
     lambda a, cc: setattr(a, "_persist_disabled", True),  # background-review fork
     lambda a, cc: setattr(a, "api_mode", "codex_app_server"),
-    lambda a, cc: setattr(a, "codex_responses_native_compaction", True),
+    lambda a, cc: (setattr(a, "codex_responses_native_compaction", True), setattr(a, "api_mode", "codex_responses"), setattr(a, "provider", "openai-codex"), setattr(a, "base_url", "https://chatgpt.com/backend-api/codex"), setattr(a, "model", "gpt-5.6")),
     lambda a, cc: setattr(cc, "_micro_compact_enabled", True),
     lambda a, cc: setattr(cc, "_summary_failure_cooldown_until", time.monotonic() + 60),
     lambda a, cc: setattr(cc, "_fallback_compression_streak", 2),  # summary model benched
@@ -736,7 +738,7 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",
-                        quiet_mode=True, skip_context_files=True, skip_memory=True)
+                        quiet_mode=True, skip_context_files=True, skip_memory=True, max_tokens=8192)
     agent.client = MagicMock()
     agent._cached_system_prompt = "You are helpful."
     agent._use_prompt_caching = False

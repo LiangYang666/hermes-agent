@@ -31,6 +31,9 @@ def _agent(db, session_id: str):
             persistence=db, session_id=session_id, skip_context_files=True, skip_memory=True,
         )
     agent._compression_feasibility_checked = True
+    # Explicit output cap: the policy only starts background preparation when the reserve and
+    # window are both known and the request fits.
+    agent.max_tokens = 8192
     cc = agent.context_compressor
     cc.context_length, cc.threshold_tokens, cc.tail_token_budget = 40960, 20000, 2500
     cc.protect_first_n, cc.protect_last_n = 3, 5

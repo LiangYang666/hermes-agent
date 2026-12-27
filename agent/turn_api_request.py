@@ -130,6 +130,20 @@ class RequestDeferred(Exception):
     """A main-turn request that no longer fits while its session's background compression runs."""
 
 
+class RequestCompactionNeeded(Exception):
+    """The final pre-send check requires a synchronous summary before this request may go out.
+
+    One-shot per history identity: the conversation loop answers it with one forced preflight
+    pass, and the same history cannot raise it again (insufficient progress ends the retries
+    instead of looping).
+    """
+
+    def __init__(self, decision: Any = None, history_key: tuple = ()):
+        super().__init__("compaction required before send")
+        self.decision = decision
+        self.history_key = history_key
+
+
 def build_request_payload(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, api_call_count: Any, api_request_id: Any, effective_task_id: Any,
@@ -196,6 +210,7 @@ def build_request_payload(
             note_output_reserve(agent, max(planned_reserve, _output_reserve(agent, api_kwargs)))
         if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
             raise RequestDeferred(agent.session_id)
+        _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
     from agent.prompt_cache_clock import record_attempt_sent
     record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(
@@ -252,6 +267,70 @@ def build_api_request(
                 type(agent.client).__name__,
             )
     return built
+
+
+def _maybe_require_presend_compaction(agent: Any, api_messages: Any, api_kwargs: Any) -> None:
+    """Final pre-send check on the REAL payload through the shared compaction policy.
+
+    If the policy says ``sync`` (over budget, unknown budget, native disabled/rejected, forced),
+    the request must not go out as-is: raise a one-shot :class:`RequestCompactionNeeded` so the
+    turn loop runs one forced preflight pass. ``background`` may kick a prepared pass when the
+    request still fits; ``native``/``none`` send untouched.
+    """
+    if not getattr(agent, "compression_enabled", False):
+        return
+    if getattr(agent, "api_mode", None) == "codex_app_server":
+        return  # the app-server owns compaction on that route
+    from agent.compaction_policy import BACKGROUND, SYNC, background_available, decide_for_agent, payload_wire_estimate
+
+    decision = decide_for_agent(agent, messages=api_messages, payload=api_kwargs)
+    if decision.action == BACKGROUND:
+        if background_available(agent):
+            from agent.prepared_compaction import maybe_prepare
+
+            maybe_prepare(
+                agent, api_messages, origin="pre_dispatch", estimate=payload_wire_estimate(api_kwargs),
+            )
+        return
+    if decision.action != SYNC:
+        return
+    if decision.reason == "native_rejected":
+        # A provider's rejection only makes the server-side branch unavailable; it needs a
+        # local summary only once the request actually crosses the local trigger. A below-
+        # threshold retry after rejecting context_management must go out unchanged.
+        local_threshold = getattr(getattr(agent, "context_compressor", None), "threshold_tokens", 0) or 0
+        if payload_wire_estimate(api_kwargs) < local_threshold:
+            return
+    from agent.compaction_policy import history_key_for
+
+    history_key = history_key_for(api_messages)
+    if history_key and getattr(agent, "_compaction_escalated_key", None) == history_key:
+        logger.warning(
+            "Compaction policy still requires a synchronous summary for the same history "
+            "(%s); sending instead of escalating twice",
+            decision.reason,
+        )
+        return
+    try:
+        agent._compaction_escalated_key = history_key
+    except Exception:
+        pass
+    raise RequestCompactionNeeded(decision, history_key)
+
+
+def begin_forced_preflight(agent: Any, state: Any, exc: RequestCompactionNeeded) -> None:
+    """Answer :class:`RequestCompactionNeeded` with one forced preflight pass on the next iteration."""
+    try:
+        agent._force_preflight_compaction = True
+    except Exception:
+        pass
+    retry = getattr(state, "_retry", None)
+    if retry is not None:
+        retry.restart_with_compressed_messages = True
+    logger.info(
+        "Final pre-send compaction required (%s); forcing one preflight pass",
+        getattr(getattr(exc, "decision", None), "reason", "unknown"),
+    )
 
 
 def _deferred_marker_active(agent: Any) -> bool:

@@ -238,18 +238,16 @@ def native_compaction_safe_for_next_request(
                 estimates.append(est)
         if not estimates:
             return False
-        estimate = max(estimates)
-        threshold = resolve_compact_threshold(
-            getattr(agent, "codex_responses_compact_threshold", None),
-            getattr(compressor, "threshold_tokens", None),
-        )
-        if estimate < threshold:
-            return False
-        reserve = max(
-            _positive_int(getattr(compressor, "max_tokens", None)) or 0,
-            _positive_int(getattr(agent, "max_tokens", None)) or 0,
-        )
-        return estimate + reserve + NATIVE_SAFE_SEND_HEADROOM_TOKENS <= window
+        # Thin wrapper: the shared policy is the definition of the native branch (including
+        # the unknown output reserve, which never counts as "reserves nothing"). The wrapper
+        # answers "may native compaction own this request", so the local trigger is disabled.
+        import dataclasses
+
+        from agent.compaction_policy import NATIVE, build_compaction_request, decide_compaction
+
+        request = build_compaction_request(agent, estimate=max(estimates), messages=messages)
+        request = dataclasses.replace(request, local_threshold=0)
+        return decide_compaction(request).action == NATIVE
     except Exception:
         logger.debug("native compaction safety check failed closed to local summarization", exc_info=True)
         return False

@@ -213,8 +213,12 @@ def prepare_iteration(
     # Adopt a background in-place compaction that committed since the previous model call:
     # at this pre-request boundary the turn's live tail can be preserved without blocking
     # the foreground while the summary is still running.
-    from agent.conversation_compression_adoption import maybe_adopt_external_compaction
+    from agent.conversation_compression_adoption import adopt_committed_summary, maybe_adopt_external_compaction
     _adoption = maybe_adopt_external_compaction(agent, messages, current_turn_user_idx)
+    if _adoption is None:
+        # Also compare this agent's named commit (identity + conversation revision) with the
+        # live snapshot; a second adoption of the same summary is a no-op.
+        _adoption = adopt_committed_summary(agent, messages, current_turn_user_idx)
     if _adoption is not None:
         current_turn_user_idx = _adoption.current_turn_user_idx
 
