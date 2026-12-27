@@ -103,6 +103,7 @@ def test_fetch_account_usage_codex(monkeypatch):
                     },
                 },
                 "credits": {"has_credits": True, "balance": 12.5},
+                "rate_limit_reset_credits": {"available_count": 2},
             }
         ),
     )
@@ -116,6 +117,7 @@ def test_fetch_account_usage_codex(monkeypatch):
     assert snapshot.windows[0].used_percent == 15.0
     assert snapshot.windows[0].reset_at == datetime.fromtimestamp(1_900_000_000, tz=UTC)
     assert "Credits balance: $12.50" in snapshot.details
+    assert snapshot.reset_credits == 2
 
 
 def _register_profile(monkeypatch, profile):

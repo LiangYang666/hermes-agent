@@ -77,8 +77,9 @@ class AccountUsagePolicy(TypedDict, total=False):
     an unknown or malformed value falls back to its default and never raises. A plugin returns a
     plain ``dict``, so it never needs to import this class.
 
-    ``fetch_mode``: ``"background"`` (default; catalog reads refresh the cache) or ``"on_demand"``
-    (only an explicit picker/``/usage``/``/status`` read fetches; catalog reads never poll).
+    ``fetch_mode``: ``"background"`` (default; catalog reads refresh the cache), ``"on_demand"``
+    (only the open picker's explicit read, with a declared display contract), or ``"explicit"``
+    (only an explicit ``hermes usage --provider …``/integration read; never polled by catalogs).
     ``display_mode``: ``"low_only"`` (default; a chip only when nearly spent) or ``"persistent"``
     (one pooled allowance, always shown). ``show_in_status``: include the usage block in
     ``/status`` (default False). These three are orthogonal and honored for any declared policy.

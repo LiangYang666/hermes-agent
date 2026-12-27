@@ -32,6 +32,8 @@ def usage_snapshot_document(snapshot) -> dict:
         ],
         "details": list(snapshot.details),
         "unavailable_reason": snapshot.unavailable_reason,
+        "reset_credits": snapshot.reset_credits,
+        "balance": snapshot.balance,
     }
 
 
