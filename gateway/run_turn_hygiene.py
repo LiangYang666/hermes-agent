@@ -267,6 +267,57 @@ class GatewayTurnHygieneMixin:
                 _needs_compress = False
 
         if _needs_compress:
+            # Same policy as the turn loop: when native (server-side) compaction provably owns
+            # the request, do not start a detached local summary the server will supersede.
+            from types import SimpleNamespace
+            from agent.compaction_policy import NATIVE, build_compaction_request, decide_compaction
+            from agent.native_compaction import resolve_compact_threshold
+
+            _hyg_cfg = hs.data.get("compression") if isinstance(hs.data, dict) else None
+            _hyg_cfg = _hyg_cfg if isinstance(_hyg_cfg, dict) else {}
+            _hyg_subject = None
+            with suppress(Exception):
+                from gateway.run import _cached_agent_for_hygiene
+
+                _hyg_subject = _cached_agent_for_hygiene(self, session_key)
+            if _hyg_subject is not None and not hasattr(_hyg_subject, "context_compressor"):
+                _hyg_subject = None  # pending sentinel or non-agent cache entry
+            if _hyg_subject is None:
+                _hyg_api_mode = (
+                    "codex_responses"
+                    if (hs.provider == "openai-codex" or "backend-api/codex" in (hs.base_url or ""))
+                    else "chat_completions"
+                )
+                _hyg_subject = SimpleNamespace(
+                    api_mode=_hyg_api_mode, provider=hs.provider or "", base_url=hs.base_url or "",
+                    model=hs.model or "", max_tokens=None, compression_enabled=True,
+                    compression_checkpoint_required=False, session_id=session_entry.session_id,
+                    codex_responses_native_compaction=_hyg_cfg.get("codex_responses_native", "auto"),
+                    codex_responses_compact_threshold=_hyg_cfg.get("codex_responses_compact_threshold"),
+                    native_send_output_reserve_tokens=_hyg_cfg.get("native_send_output_reserve_tokens"),
+                    context_compressor=SimpleNamespace(
+                        context_length=_hyg_context_length, threshold_tokens=_compress_token_threshold,
+                        max_tokens=None, prepared_compaction=None,
+                    ),
+                )
+            _hyg_request = dataclasses.replace(
+                build_compaction_request(_hyg_subject, estimate=_approx_tokens, messages=history),
+                window=_hyg_context_length,
+                local_threshold=_compress_token_threshold,
+                native_threshold=resolve_compact_threshold(
+                    _hyg_cfg.get("codex_responses_compact_threshold"), _compress_token_threshold,
+                ),
+            )
+            _hyg_decision = decide_compaction(_hyg_request)
+            if _hyg_decision.action == NATIVE:
+                logger.info(
+                    "Session hygiene: native compaction owns this route (%s, ~%s tokens); "
+                    "skipping detached local pass (session %s)",
+                    _hyg_decision.reason, f"{_approx_tokens:,}", session_entry.session_id,
+                )
+                _needs_compress = False
+
+        if _needs_compress:
             logger.info(
                 "Session hygiene: %s messages, ~%s tokens (%s) — auto-compressing "
                 "(threshold: %s%% of %s = %s tokens)",

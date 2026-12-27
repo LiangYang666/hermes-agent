@@ -1,0 +1,11 @@
+{
+  "expect": "fixed",
+  "description": "After #178 the same unchanged request is scheduled by one policy: post-tool and pre-dispatch both choose native, no synchronous summary runs before send, and the outbound Responses payload carries context_management.",
+  "computed_local_threshold": 231200,
+  "computed_native_threshold": 223008,
+  "post_tool_decision": "native",
+  "pre_dispatch_decision": "native",
+  "presend_decision": "native",
+  "sync_summaries_before_send": 0,
+  "outbound_context_management": true
+}

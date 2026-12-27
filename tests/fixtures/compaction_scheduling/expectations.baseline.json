@@ -1,0 +1,8 @@
+{
+  "expect": "baseline",
+  "description": "Upstream Hermes v1.1.1 / main@95e707d1 before #178: the post-tool check can start a synchronous local summary immediately after tools, so at least one sync summary runs before send.",
+  "post_tool_sync_summaries": {"gte": 1},
+  "pre_dispatch_sync_summaries": "any",
+  "sync_summaries_before_send": {"gte": 1},
+  "outbound_context_management": "any"
+}

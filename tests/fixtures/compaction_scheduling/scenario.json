@@ -1,0 +1,16 @@
+{
+  "name": "issue-178-compaction-scheduling",
+  "description": "Window 272000, prior provider prompt 176505, one tool batch raises the anchored estimate to 233686, crossing both the local trigger (231200 = 85% of 272000) and the native Responses threshold (223008 = local - 8192). An explicit safe output reserve of 32768 keeps 233686 + 32768 + 4096 = 270550 <= 272000.",
+  "window": 272000,
+  "prior_prompt_tokens": 176505,
+  "post_batch_estimate": 233686,
+  "local_trigger_tokens": 231200,
+  "native_threshold_tokens": 223008,
+  "reserve_tokens": 32768,
+  "native_send_headroom_tokens": 4096,
+  "local_threshold_ratio": 0.85,
+  "model": "gpt-5.6",
+  "provider": "openai-codex",
+  "api_mode": "codex_responses",
+  "base_url": "https://chatgpt.com/backend-api/codex"
+}
