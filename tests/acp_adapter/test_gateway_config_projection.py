@@ -90,7 +90,6 @@ async def test_unchanged_session_info_including_service_tier_does_not_rebuild_co
 
     def model_state(info):
         calls.append(info)
-        return None
 
     async def session_config_options(*args, **kwargs):
         return []
@@ -123,7 +122,6 @@ async def test_slow_model_state_projection_does_not_block_the_event_pump(monkeyp
     def model_state(info):
         building.set()
         release.wait(30)
-        return None
 
     async def session_config_options(*args, **kwargs):
         return []
