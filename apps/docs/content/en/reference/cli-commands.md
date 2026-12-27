@@ -780,12 +780,18 @@ login with HTTP 401, the command refreshes that same pool entry once and retries
     {"label": "Weekly", "used_percent": 12.5, "resets_at": "2026-09-25T09:00:00+00:00", "detail": null}
   ],
   "details": ["You have 1 reset banked - use /usage reset to activate"],
-  "unavailable_reason": null
+  "unavailable_reason": null,
+  "reset_credits": 1,
+  "balance": null
 }
 ```
 
 `used_percent` is `null` when the provider did not report the window; `resets_at` is ISO-8601 UTC or `null`
-(some windows carry a free-text `detail` instead); `plan` is `null` when unknown.
+(some windows carry a free-text `detail` instead); `plan` is `null` when unknown. `reset_credits` is the
+structured banked-reset count for Codex (`null` when the provider does not report it); `balance` is the
+structured prepaid balance for providers that report one (DeepSeek):
+`{"available": true, "entries": [{"currency": "CNY", "total_balance": "33.12", "granted_balance": "0.00", "topped_up_balance": "33.12"}]}`,
+`null` for window-based providers.
 
 ## `hermes status`
 

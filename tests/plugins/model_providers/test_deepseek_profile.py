@@ -200,6 +200,128 @@ class TestDeepSeekFullKwargsIntegration:
         assert "reasoning_effort" not in kwargs
 
 
+class TestDeepSeekAccountUsage:
+    """``fetch_account_usage`` surfaces the prepaid balance for /usage and Studio."""
+
+    def _patch_runtime(self, monkeypatch, *, api_key="key", base_url="https://api.deepseek.com/v1"):
+        monkeypatch.setattr(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            lambda **kwargs: {"api_key": api_key, "base_url": base_url},
+        )
+
+    def _patch_client(self, monkeypatch, payload, calls=None):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return payload
+
+        class FakeClient:
+            def __init__(self, timeout=None):
+                self.timeout = timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, url, headers=None):
+                if calls is not None:
+                    calls.append({"url": url, "headers": headers})
+                return FakeResponse()
+
+        monkeypatch.setattr("httpx.Client", FakeClient)
+
+    def test_balance_comes_from_api_root_with_bearer_token(self, deepseek_profile, monkeypatch):
+        assert deepseek_profile.account_usage_policy() == {"fetch_mode": "explicit"}
+        calls = []
+        self._patch_runtime(monkeypatch)
+        self._patch_client(monkeypatch, {
+            "is_available": True,
+            "balance_infos": [{
+                "currency": "CNY", "total_balance": "33.12",
+                "granted_balance": "0.00", "topped_up_balance": "33.12",
+            }],
+        }, calls)
+
+        snapshot = deepseek_profile.fetch_account_usage()
+
+        assert calls == [{
+            "url": "https://api.deepseek.com/user/balance",
+            "headers": {"Authorization": "Bearer key", "Accept": "application/json"},
+        }]
+        assert snapshot is not None
+        assert snapshot.provider == "deepseek" and snapshot.source == "balance_api"
+        assert snapshot.windows == ()
+        assert snapshot.balance == {"available": True, "entries": [{
+            "currency": "CNY", "total_balance": "33.12",
+            "granted_balance": "0.00", "topped_up_balance": "33.12",
+        }]}
+        assert snapshot.details == ("Balance: CNY 33.12 (granted 0.00, topped up 33.12)",)
+
+    def test_missing_credential_skips_the_request(self, deepseek_profile, monkeypatch):
+        self._patch_runtime(monkeypatch, api_key="")
+        monkeypatch.setattr("httpx.Client", lambda *a, **k: pytest.fail("no HTTP without a key"))
+        assert deepseek_profile.fetch_account_usage() is None
+
+    def test_callable_key_is_not_resolved_by_the_profile_hook(self, deepseek_profile):
+        assert deepseek_profile.fetch_account_usage(api_key=lambda: "key") is None
+
+    @pytest.mark.parametrize("base_url, expected", [
+        ("https://api.deepseek.com/v1", "https://api.deepseek.com/user/balance"),
+        ("https://api.deepseek.com/v1/", "https://api.deepseek.com/user/balance"),
+        ("https://api.deepseek.com/anthropic", "https://api.deepseek.com/user/balance"),
+        ("https://api.deepseek.com/anthropic/v1", "https://api.deepseek.com/user/balance"),
+        ("https://api.deepseek.com", "https://api.deepseek.com/user/balance"),
+        ("https://proxy.example.test/v1", "https://proxy.example.test/user/balance"),
+        (None, "https://api.deepseek.com/user/balance"),
+    ])
+    def test_balance_url_normalizes_runtime_base(self, base_url, expected):
+        from plugins.model_providers.deepseek import _balance_url
+
+        assert _balance_url(base_url) == expected
+
+    def test_unavailable_account_keeps_balance_and_flags_it(self, deepseek_profile, monkeypatch):
+        self._patch_runtime(monkeypatch)
+        self._patch_client(monkeypatch, {
+            "is_available": False,
+            "balance_infos": [{
+                "currency": "USD", "total_balance": "0.00",
+                "granted_balance": "0.00", "topped_up_balance": "0.00",
+            }],
+        })
+
+        snapshot = deepseek_profile.fetch_account_usage()
+
+        assert snapshot is not None
+        assert snapshot.balance == {"available": False, "entries": [{
+            "currency": "USD", "total_balance": "0.00",
+            "granted_balance": "0.00", "topped_up_balance": "0.00",
+        }]}
+        assert snapshot.details[-1] == "Balance is not available for API calls"
+
+    def test_malformed_balance_entries_are_skipped(self, deepseek_profile, monkeypatch):
+        self._patch_runtime(monkeypatch)
+        self._patch_client(monkeypatch, {
+            "is_available": True,
+            "balance_infos": [
+                "not-a-dict",
+                {"currency": ""},
+                {"currency": "CNY", "total_balance": "1.00"},
+            ],
+        })
+
+        snapshot = deepseek_profile.fetch_account_usage()
+
+        assert snapshot is not None
+        assert snapshot.balance == {"available": True, "entries": [{
+            "currency": "CNY", "total_balance": "1.00",
+            "granted_balance": "0", "topped_up_balance": "0",
+        }]}
+
+
 class TestDeepSeekAuxModel:
     """DeepSeek aux model is set on the profile so users stop seeing the
     bogus 'No auxiliary LLM provider configured' warning (#26924).

@@ -75,6 +75,25 @@ def test_persistent_defaults_follow_display_mode():
         **DEFAULTS, "display_mode": "persistent", "precision": 1, "show_unavailable": True}
 
 
+def test_explicit_fetch_mode_is_kept_for_explicit_only_sources():
+    assert normalize_account_usage_policy({"fetch_mode": "explicit"}) == {
+        **DEFAULTS, "fetch_mode": "explicit"}
+
+
+def test_explicit_fetch_mode_never_enters_inventory_usage(monkeypatch):
+    """An explicit-only provider must not get a usage key / forever-pending row in catalogs."""
+    from hermes_cli.inventory import _apply_usage
+
+    _register(monkeypatch, _PolicyProfile(policy={"fetch_mode": "explicit"}))
+    monkeypatch.setattr(
+        "agent.account_usage_cache.cached_account_usage",
+        lambda *a, **k: pytest.fail("explicit-only usage must not be read by catalog scans"),
+    )
+    row = {"slug": SLUG, "authenticated": True}
+    _apply_usage([row])
+    assert "usage" not in row and "usage_pending" not in row
+
+
 @pytest.mark.parametrize("raw", [
     {"fetch_mode": "sometimes", "display_mode": 3, "precision": 2, "warn_used_percent": "80",
      "danger_used_percent": math.nan, "show_in_status": "yes", "show_unavailable": 1,

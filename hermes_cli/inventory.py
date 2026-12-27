@@ -421,6 +421,11 @@ def _apply_usage(rows: list[dict], *, context: Optional[ConfigContext] = None) -
                 continue
         supports_usage = has_account_usage(slug)
         policy = declared_account_usage_policy(slug) if supports_usage else None
+        if policy and policy["fetch_mode"] == "explicit":
+            # Explicit-only sources (e.g. DeepSeek's prepaid balance read by `hermes usage` and
+            # Studio's account-usage endpoint) must not enter automatic catalog reads at all:
+            # they have no windows, so the picker would otherwise show a forever-pending row.
+            supports_usage = False
         if policy and policy["fetch_mode"] == "on_demand":
             if pooled_sizes.get(slug, 0) < 2:
                 row["usage"] = {"on_demand": True, **usage_display_config(policy)}
@@ -517,7 +522,7 @@ def _pool_usage_accounts(slug: str, wire_windows, account_resets_at,
         return None
     live = [e for e in entries if e.last_status != STATUS_DEAD]
     sole = len(live) <= 1
-    supports_usage = has_account_usage(slug) and _usage_fetch_mode(slug) != "on_demand"
+    supports_usage = has_account_usage(slug) and _usage_fetch_mode(slug) not in ("on_demand", "explicit")
     now = time.time()
     accounts: list[dict] = []
     seen: dict[tuple[str, str, str], dict] = {}
