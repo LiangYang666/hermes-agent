@@ -1016,6 +1016,26 @@ class SessionRepository(Protocol):
         """Merge ``patch`` into ``model_config``; ``None`` removes a key. No-op for an empty id, an empty patch or a missing row."""
         ...
 
+    def claim_prepared_compaction(
+        self, session_id: SessionId, key: str, token: str, window_key: str,
+        payload: Mapping[str, Any], now: float, ttl: float,
+    ) -> bool:
+        """Atomically claim the single prepared-compaction worker for a session window.
+
+        A running claim owned by another token whose ``expires_at`` is still in the future
+        refuses the claim; otherwise this token is written under ``key``. Returns True only
+        when this token owns the stored claim afterwards.
+        """
+        ...
+
+    def finish_prepared_compaction(
+        self, session_id: SessionId, key: str, token: str,
+        record: Optional[Mapping[str, Any]], now: float,
+    ) -> bool:
+        """Record completion (``record``) or release (``record=None``) only when this token
+        still owns the claim under ``key``; another owner's claim is left untouched."""
+        ...
+
     def patch_model_config_at_tip(self, session_id: SessionId,
                                   patch: Mapping[str, Optional[JsonValue]]) -> SessionId:
         """Merge ``patch`` into the LIVE TIP's ``model_config`` and return that tip; ``None`` removes a key.

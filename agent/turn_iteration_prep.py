@@ -191,6 +191,18 @@ def prepare_iteration(
         from agent.nous_wire import apply_pending_wire_switch
         apply_pending_wire_switch(agent)
 
+    # Issue #165: a background/other-path commit may have replaced the durable prefix while
+    # this turn is in flight; adopt it before any request is built from the stale snapshot.
+    if current_turn_user_idx is not None:
+        try:
+            from agent.compaction.adoption import maybe_adopt_external_compaction
+
+            adopted = maybe_adopt_external_compaction(agent, messages, current_turn_user_idx)
+            if adopted is not None:
+                current_turn_user_idx = adopted.current_turn_user_idx
+        except Exception:
+            logger.debug("external compaction adoption failed", exc_info=True)
+
     active_system_prompt = _sync_active_system_prompt_for_route(agent, active_system_prompt, turn_id)
 
     # Fire step_callback for gateway hooks (agent:step event).

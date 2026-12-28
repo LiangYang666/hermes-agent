@@ -178,7 +178,8 @@ class GatewayReplyMixin:
             # (``run_turn_progress._status_callback_sync``); ACP carries it in ``_meta.hermes``.
             from acp_adapter.events import make_status_update
             update = make_status_update(payload.get("kind"), payload.get("text"),
-                                        payload.get("items"), payload.get("truncated"))
+                                        payload.get("items"), payload.get("truncated"),
+                                        payload.get("compaction"))
         else:
             import json
             from acp_adapter.events import _build_plan_update_from_todo_result

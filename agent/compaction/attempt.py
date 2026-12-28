@@ -680,6 +680,8 @@ _DURABLE_VERBS = {
     "set_compression_recovery_deadline": ("lineage", "set_compression_recovery_deadline"),
     "get_session_model_config_value": ("sessions", "get_model_config_value"),
     "patch_session_model_config": ("sessions", "patch_model_config"),
+    "claim_prepared_compaction": ("sessions", "claim_prepared_compaction"),
+    "finish_prepared_compaction": ("sessions", "finish_prepared_compaction"),
     "record_compression_failure_cooldown": ("messages", "record_compression_cooldown"),
     "clear_compression_failure_cooldown": ("messages", "clear_compression_cooldown"),
     "get_compression_failure_cooldown_row": ("messages", "read_compression_cooldown_snapshot"),
