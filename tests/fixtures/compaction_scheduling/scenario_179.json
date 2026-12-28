@@ -1,0 +1,68 @@
+{
+  "issue": "hermes-studio#179",
+  "description": "Boundary sweeps for the shared compaction policy + explicit native checkpoint recovery: window 272000, 4096 safety margin, wire estimates 266878 and 234693, reserves swept on both sides of the native-send boundary (1026 / 33211) and unknown.",
+  "model": "gpt-5.6",
+  "provider": "openai-codex",
+  "api_mode": "codex_responses",
+  "base_url": "https://chatgpt.com/backend-api/codex",
+  "window": 272000,
+  "local_trigger_tokens": 231200,
+  "local_threshold_ratio": 0.85,
+  "native_threshold_tokens": 223008,
+  "reserve_tokens": 32768,
+  "safety_margin_tokens": 4096,
+  "sweep": [
+    {
+      "estimate": 266878,
+      "boundary": 1026,
+      "reserves": [
+        {
+          "label": "b_minus_1",
+          "tokens": 1025
+        },
+        {
+          "label": "b",
+          "tokens": 1026
+        },
+        {
+          "label": "b_plus_1",
+          "tokens": 1027
+        },
+        {
+          "label": "over",
+          "tokens": 5123
+        },
+        {
+          "label": "unknown",
+          "tokens": null
+        }
+      ]
+    },
+    {
+      "estimate": 234693,
+      "boundary": 33211,
+      "reserves": [
+        {
+          "label": "b_minus_1",
+          "tokens": 33210
+        },
+        {
+          "label": "b",
+          "tokens": 33211
+        },
+        {
+          "label": "b_plus_1",
+          "tokens": 33212
+        },
+        {
+          "label": "over",
+          "tokens": 37308
+        },
+        {
+          "label": "unknown",
+          "tokens": null
+        }
+      ]
+    }
+  ]
+}
