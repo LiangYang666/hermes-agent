@@ -96,8 +96,6 @@ AUTO_SETTLED_LOST_TURN_NOTICE = (
 OPEN_TURN_TAIL_ROLES = frozenset({"user", "tool"})
 # ``messages.display_kind`` of that row: display-only (stripped before every provider request),
 # so renderers show a Hermes notice and room pollers never read it as the model's reply.
-FAILED_TURN_DISPLAY_KIND = "failed_turn"
-
 
 # ---- safety-refused turn, retained for display only -------------------------------------------
 # A content-policy refusal is deterministic for the unchanged conversation (the filter judges the

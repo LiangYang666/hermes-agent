@@ -47,7 +47,6 @@ def test_a_receipt_from_a_newer_owner_does_not_brick_an_older_one():
 def _fresh_agent_kwargs(monkeypatch, observer):
     """The kwargs the turn runner hands AIAgent for a session carrying *observer*."""
     from gateway import session_execution
-    from gateway.session_policy import LocalSessionPolicy
 
     policy = LocalSessionPolicy(**{**_policy().__dict__, 'observer': observer})
     monkeypatch.setattr('gateway.session_policy.policy_for_source', lambda runner, src: policy)

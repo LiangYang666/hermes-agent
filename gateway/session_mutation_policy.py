@@ -167,7 +167,7 @@ def _apply_context_budget_live(authority, session_id, tokens) -> None:
                                       custom_providers=custom_providers)
     agent.context_compressor.update_model(model=agent.model, context_length=window, base_url=agent.base_url,
                                           api_key=agent.api_key, provider=agent.provider, api_mode=agent.api_mode)
-    from agent.conversation_compression_feasibility import revalidate_compression_feasibility
+    from agent.compaction._feasibility import revalidate_compression_feasibility
     revalidate_compression_feasibility(agent)
 
 

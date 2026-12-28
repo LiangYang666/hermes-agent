@@ -79,7 +79,7 @@ def has_result_record(store, admission_id: str) -> bool:
     for settlement; it never decides whether a turn settles. *store* is the profile's persistence
     handle: the state_meta repository is the door, never a raw connection.
     """
-    from hermes_state_terminal import RESULT_PREFIX
+    from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
     return store.state_meta.get(RESULT_PREFIX + admission_id) is not None
 
 
