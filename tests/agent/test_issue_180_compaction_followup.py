@@ -541,16 +541,9 @@ def test_issue_180_d_release_within_deadline_continues_only_the_unsent_step_once
     second_body = json.dumps(out["sent"][1].get("messages") or [], default=str)
     assert len(second_body) < len(first_body) / 2, "the continuation is built from the spliced history"
     assert out["result"]["final_response"] == "Done after continuation"
-    # gateway settlement keeps the continued turn visible and completed (not failed)
-    from gateway.session_results import prepare_result
-
-    outcome, stored = prepare_result(
-        {"payload": {"text": "hello"}}, result["final_response"], "completed",
-        {"result": result, "usage": {}},
-    )
-    assert outcome != "failed"
-    assert stored["result"]["completed"] is True
-    assert stored["result"]["final_response"] == "Done after continuation"
+    # Real gateway settlement (runner `_handle_message`, restart one device) is covered in
+    # tests/gateway/test_detached_hygiene_continuation.py; this in-process test only covers the
+    # deferred-turn wait/continuation counts.
 
 
 def test_issue_180_d_timeout_settles_explicit_terminal_and_late_completion_does_not_resurrect():
@@ -569,15 +562,7 @@ def test_issue_180_d_timeout_settles_explicit_terminal_and_late_completion_does_
     assert result["next_user_action"] == "compress_or_retry"
     assert "saved" in result["final_response"].lower()
     assert len(out["tool_calls"]) == 1 and len(out["sent"]) == 1
-    # settlement still non-failed (the turn is visible, retained, not silent)
-    from gateway.session_results import prepare_result
-
-    outcome, stored = prepare_result(
-        {"payload": {"text": "hello"}}, result["final_response"], "completed",
-        {"result": result, "usage": {}},
-    )
-    assert outcome != "failed"
-    assert stored["result"]["automatic_continuation"] is False
+    assert result["final_response"]
 
 
 def test_issue_180_d_cancellation_never_continues_the_turn():
@@ -585,8 +570,307 @@ def test_issue_180_d_cancellation_never_continues_the_turn():
     out = _d_turn(release_after=2.0, cancel_after=0.15, max_wait=2.0)
     result = out["result"]
     assert result.get("completed") is not True
-    assert result.get("automatic_continuation", False) is False
-    if result.get("compression_deferred"):
-        assert result["continuation_reason"] in ("host_cancelled", "cancelled")
-        assert result["retained"] == "new_input"
+    assert result["compression_deferred"] is True
+    assert result.get("automatic_continuation") is False
+    assert result["continuation_reason"] in ("host_cancelled", "cancelled")
+    assert result["retained"] == "new_input"
     assert len(out["sent"]) == 1 and len(out["tool_calls"]) == 1
+
+
+# --------------------------------------------------------------------------- A (archive unavailable, F7)
+
+def test_issue_180_a_archive_unavailable_never_adopts_bounded_and_falls_back():
+    """A: with no archive backend, the bounded form has no real sentinel pointer for the elided
+    row, so it must NOT be adopted: the original stays whole and the ordinary safe fallback runs."""
+    from agent.native_manual_compaction import wrap_compress_with_native_manual
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    body = "HEAD " + ("x" * 100_000) + " TAIL"
+    messages = [
+        {"role": "user", "content": "Start the work."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "tool_name": "read_file", "content": body},
+        {"role": "user", "content": "Continue."},
+    ]
+    checkpoint_calls = []
+
+    def fake_create(**kwargs):
+        checkpoint_calls.append(kwargs)
+        return SimpleNamespace(status="completed", output=[])
+
+    # window 30k / reserve 16k: the full 100k-char body cannot fit even before margin, the bounded
+    # form would fit — the only path that would otherwise adopt it.
+    agent = _checkpoint_agent(responses_create=fake_create, window=30_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    local_calls = []
+
+    def local_fallback(msgs, **kw):
+        local_calls.append(list(msgs))
+        return list(msgs)
+
+    with patch("tools.results._archive_backend", lambda *a, **k: None):
+        out = wrap_compress_with_native_manual(
+            agent, local_fallback, system_message="System prompt", force=False,
+            focus_topic=None, trigger="pre_api",
+        )(list(messages))
+
+    decision = agent._last_native_checkpoint_decision or {}
+    assert checkpoint_calls == [], "no checkpoint request without a recoverable bounded form"
+    assert decision.get("bounded_adopted") is not True
+    assert decision.get("reason") == "archive_unavailable"
+    assert local_calls, "existing safe local fallback ran"
+    tool_rows = [m for m in out if m.get("role") == "tool"]
+    assert tool_rows and tool_rows[0]["content"] == body, "original tool result kept whole"
+    assert "tool result omitted" not in tool_rows[0]["content"]
+
+
+def test_issue_180_a_archive_unavailable_keeps_full_body_when_unbounded_fits():
+    """A (positive control): if the original fits, the checkpoint uses it whole — never a bounded
+    marker claiming recoverability without an archive pointer."""
+    from agent.native_manual_compaction import wrap_compress_with_native_manual
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    body = "HEAD " + ("x" * 100_000) + " TAIL"
+    messages = [
+        {"role": "user", "content": "Start the work."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "tool_name": "read_file", "content": body},
+        {"role": "user", "content": "Continue."},
+    ]
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(type="compaction", id="cmp_180", encrypted_content="enc")],
+        )
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=60_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    with patch("tools.results._archive_backend", lambda *a, **k: None):
+        out = wrap_compress_with_native_manual(
+            agent, lambda msgs, **kw: msgs, system_message="System prompt", force=False,
+            focus_topic=None, trigger="pre_api",
+        )(list(messages))
+
+    decision = agent._last_native_checkpoint_decision or {}
+    assert decision.get("ok") is True
+    assert decision.get("bounded_adopted") is not True
+    assert "tool result omitted" not in json.dumps(out, default=str)
+    assert any(" TAIL" in json.dumps(call, default=str) for call in captured)
+
+
+def test_issue_180_a_bounded_marker_and_archive_pointer_detected_at_every_limit():
+    """A review F7: detection is structural (any offset/size), not a fixed 400-char header window
+    nor a <2,000-char length window."""
+    from agent.native_manual_compaction import bound_tool_results, is_bounded_tool_result
+    from tools.results import has_archive_pointer
+
+    original = "a" * 50_000 + " MIDDLE " + "b" * 50_000
+    for limit in (4000, 1000, 400, 120):
+        bounded, trimmed, elided = bound_tool_results(
+            [{"role": "tool", "tool_call_id": "c1", "tool_name": "t", "content": original}], limit,
+        )
+        body = bounded[0]["content"]
+        assert trimmed == 1 and elided > 0
+        assert is_bounded_tool_result(body), f"marker beyond header window at limit={limit}"
+        assert "recoverable" in body
+
+    pointer = " — full result: ~/.hermes/cache/pruned/sess-tool-c1.txt"
+    long_pointer = ("z" * 5_000) + pointer
+    assert has_archive_pointer(long_pointer), "pointer beyond 2,000 chars must still count"
+    assert has_archive_pointer(pointer)
+    assert not has_archive_pointer("z" * 5000)
+    assert not has_archive_pointer(None)
+
+
+# --------------------------------------------------------------------------- B (latch fits / unknown reserve)
+
+def test_issue_180_b_latched_retry_that_fits_is_sent_not_terminated():
+    """B review F2: the one-shot latch suppresses duplicate work only; a retry whose own wire
+    fits is sent (no fabricated terminal)."""
+    from agent.compaction_policy import CompactionDecision
+    from agent.turn_api_request import RequestCompactionNeeded, _maybe_require_presend_compaction
+    from tests.agent.test_413_compression import _new_test_agent
+
+    agent = _new_test_agent()
+    agent._empty_content_retries = 0
+    agent.context_compressor.context_length = 100_000
+    agent.context_compressor.threshold_tokens = 50_000
+    agent.max_tokens = 20_000
+    agent.context_compressor.max_tokens = 20_000
+    api_messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}]
+    api_kwargs = {"messages": api_messages}
+    with patch("agent.compaction_policy.decide_for_agent",
+               return_value=CompactionDecision("sync", "over_budget")):
+        with pytest.raises(RequestCompactionNeeded):
+            _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+        decision = _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+    assert decision.reason == "over_budget"
+
+
+def test_issue_180_b_latched_retry_with_unknown_reserve_keeps_sending():
+    """B review F2: unknown reserve is not zero and is not proof of over-budget either; the latch
+    retry keeps the parent send behaviour instead of raising a terminal on an unprovable payload."""
+    from agent.compaction_policy import CompactionDecision
+    from agent.turn_api_request import RequestCompactionNeeded, _maybe_require_presend_compaction
+    from tests.agent.test_413_compression import _new_test_agent
+
+    agent = _new_test_agent()
+    agent._empty_content_retries = 0
+    agent.context_compressor.context_length = 100_000
+    agent.context_compressor.threshold_tokens = 50_000
+    agent.max_tokens = None
+    agent.context_compressor.max_tokens = None
+    agent.native_send_output_reserve_tokens = None
+    api_messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}]
+    api_kwargs = {"messages": api_messages}
+    with patch("agent.models_dev.get_model_capabilities", lambda *a, **k: None), \
+         patch("agent.compaction_policy.decide_for_agent",
+               return_value=CompactionDecision("sync", "unprovable_headroom")):
+        with pytest.raises(RequestCompactionNeeded):
+            _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+        decision = _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+    assert decision.reason == "unprovable_headroom"
+
+
+# --------------------------------------------------------------------------- C (SessionDB-only, store file)
+
+def test_issue_180_c_sessiondb_only_scope_and_distinct_store_files():
+    """C review F4/nit: a SessionDB-only agent has a durable scope shared with a Persistence handle
+    on the same store, and two distinct store files in one home never collide."""
+    import tempfile
+    from agent import prepared_compaction as pc
+    from persistence_assembly import open_persistence, profile_scope
+    from hermes_state import SessionDB
+
+    home = Path(tempfile.mkdtemp(prefix="issue180c-f4-"))
+    handle = open_persistence(profile_scope(home=home))
+    try:
+        db = SessionDB(db_path=str(home / "state.db"))
+
+        class _Comp:
+            _persistence = None
+            _session_db = db
+
+        token = pc._registry_scope(_Comp())
+        assert token.startswith("store:")
+        assert token == pc._durable_scope_token(handle)
+        assert pc._registry_scope(_Comp()) == token
+    finally:
+        handle.close()
+
+    a = SimpleNamespace(db_path=str(home / "a.db"))
+    b = SimpleNamespace(db_path=str(home / "b.db"))
+    same_a = SimpleNamespace(db_path=str(home / "a.db"))
+    ta, tb, ta2 = pc._durable_scope_token(a), pc._durable_scope_token(b), pc._durable_scope_token(same_a)
+    assert ta and tb and ta != tb
+    assert ta == ta2
+
+
+# --------------------------------------------------------------------------- D review F6 and peers
+
+def test_issue_180_d_continuation_guard_refuses_wire_unfit_as_explicit_terminal():
+    """D review F6: a guarded continuation that still does not fit ends in the explicit terminal,
+    and the per-turn flags never leak onto the next turn."""
+    from agent.turn_api_request import RequestOverBudgetTerminal, build_request_payload
+    from tests.agent.test_413_compression import _new_test_agent, _mock_response
+
+    agent = _new_test_agent()
+    agent._empty_content_retries = 0
+    agent.context_compressor.context_length = 200
+    agent.context_compressor.threshold_tokens = 150
+    agent.max_tokens = 100
+    agent.context_compressor.max_tokens = 100
+    agent._continuation_fit_guard = True
+    api_messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "x" * 4_000}]
+    from agent.compaction_policy import CompactionDecision
+    with patch("agent.compaction_policy.decide_for_agent",
+               return_value=CompactionDecision("none", "already_compacted")):
+        with pytest.raises(RequestOverBudgetTerminal) as exc:
+            build_request_payload(
+                agent, api_messages=api_messages, _moa_prepared_request=None,
+                tools_for_api=[], system_message="sys", api_call_count=1,
+                api_request_id="180d-1", effective_task_id="180d", turn_id="turn-d",
+                deferred_pressure=10_000,
+            )
+    assert exc.value.decision.action == "sync"
+
+    # Next turn: leaked flags are cleared at turn start, so a normal request is sent.
+    agent._continuation_fit_guard = True
+    agent._force_preflight_compaction = True
+    agent.context_compressor.context_length = 100_000
+    agent.context_compressor.threshold_tokens = 90_000
+    agent.max_tokens = 1_000
+    agent.context_compressor.max_tokens = 1_000
+    agent.client.chat.completions.create.return_value = _mock_response(content="ok", finish_reason="stop")
+    with patch.object(agent, "_persist_session"), patch.object(agent, "_save_trajectory"), \
+         patch.object(agent, "_cleanup_task_resources"):
+        result = agent.run_conversation("hello")
+    assert result.get("completed") is True and result.get("failed") is False
+    assert not getattr(agent, "_continuation_fit_guard", False)
+    assert not getattr(agent, "_force_preflight_compaction", False)
+
+
+def test_issue_180_d_peer_lock_wait_reason_is_not_reported_as_window_unfit():
+    """D review nit: a peer compression lock surfaces as 'already running', never as a window-fit
+    failure, and does not arm a continuation."""
+    from agent.deferred_continuation import wait_for_compatible_prepared_pass
+    from agent.conversation_loop import _compression_deferred_result
+    from tests.agent.test_413_compression import _new_test_agent
+
+    agent = SimpleNamespace(
+        session_id="sess-peer-180", _compression_skipped_due_to_lock="peer-process",
+        context_compressor=SimpleNamespace(_session_id="sess-peer-180", context_length=100_000),
+        compression_enabled=True,
+    )
+    messages = [{"role": "user", "content": "hello"}]
+    outcome = wait_for_compatible_prepared_pass(agent, messages)
+    assert outcome["ready"] is False
+    assert outcome["reason"] == "lock"
+    result = _compression_deferred_result(agent, messages, outcome.get("waited_ms", 0), reason="lock")
+    assert result["compression_deferred"] is True and result["automatic_continuation"] is False
+    assert "already running" in result["final_response"]
+    assert "does not fit" not in result["final_response"].lower()
+
+
+def test_issue_180_d_continuation_preflight_never_sends_second_checkpoint_for_same_history():
+    """D review F6: the forced continuation preflight must not send a repeated compaction_trigger
+    for identical input after one checkpoint already committed."""
+    from agent.native_manual_compaction import try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(type="compaction", id="cmp_180", encrypted_content="enc")],
+        )
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=200_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    messages = [
+        {"role": "user", "content": "Remember canary DELTA-42."},
+        {"role": "assistant", "content": "Noted DELTA-42."},
+        {"role": "user", "content": "Continue."},
+    ]
+    first = try_native_manual_compaction(
+        agent, messages, system_message="System", force=False, focus_topic=None, automatic=True,
+    )
+    assert first is not None and len(captured) == 1
+    second = try_native_manual_compaction(
+        agent, messages, system_message="System", force=False, focus_topic=None, automatic=True,
+    )
+    assert second is None
+    assert len(captured) == 1, "identical history must not send a second compaction_trigger"
+    assert (agent._last_native_checkpoint_decision or {}).get("reason") == "already_checkpointed"

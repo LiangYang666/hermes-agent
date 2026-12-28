@@ -1204,6 +1204,15 @@ def _compression_deferred_result(
             "Context compaction was cancelled, so this turn will not continue automatically. Your message "
             "was saved; send it again when you are ready."
         )
+    elif reason in ("pass_failed", "detached_reload_failed"):
+        logger.info(
+            "turn deferred: compatible compaction did not leave a usable transcript (session=%s reason=%s)",
+            session, reason,
+        )
+        _final = (
+            "Context compaction did not finish with a usable transcript, so this turn stopped before its "
+            "next model call. Your message was saved; retry or run /compress to continue."
+        )
     elif reason in ("no_compatible_pass", "not_compatible", "stale", "no_prepared_state"):
         logger.info(
             "turn deferred: request does not fit and no compatible prepared compaction can splice (session=%s reason=%s)",
@@ -1782,6 +1791,11 @@ def _run_conversation_turn(
     # in-place boundary would make a later uncompressed result look compacted.
     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
     agent._last_compression_attempt_in_place = None
+    # Turn-scoped continuation flags (issue #180 D review F6): an armed guard or forced preflight
+    # must never leak onto the next turn when this one ends by interrupt, timeout or exception.
+    agent._continuation_fit_guard = False
+    agent._force_preflight_compaction = False
+    agent._continuation_armed_this_turn = False
     # A compaction that completed in an earlier turn is not this turn's resume: drop its tracker
     # so its id / elapsed time / `resumed` edge cannot leak into the new prompt (issue #179 §4.5).
     from agent.compaction_status import clear_for_turn

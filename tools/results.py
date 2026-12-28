@@ -602,8 +602,9 @@ _ARCHIVE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")  # the names the writer makes 
 
 def has_archive_pointer(content: str) -> bool:
     """True for a prune stub that names its archived original: already shortened, never re-summarized
-    (the pointer is the only way back to the body)."""
-    return len(content) < 2_000 and ARCHIVE_POINTER_SEP in content and _ARCHIVE_POINTER_RE.search(content) is not None
+    (the pointer is the only way back to the body). Structural, any offset/size: an adopted bounded
+    tool result can carry the pointer past 2,000 chars (issue #180 A review F7)."""
+    return isinstance(content, str) and _ARCHIVE_POINTER_RE.search(content) is not None
 
 
 def _with_pointer(content: Any, display_path: str) -> Any:

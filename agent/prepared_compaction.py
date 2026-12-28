@@ -57,6 +57,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent.conversation_compression_deadline import CompressionClock, request_exceeds_model_window
@@ -192,8 +193,32 @@ _READY_SUMMARIES_MAX_KEYS = 64
 _SCOPE_FALLBACKS: dict[int, tuple[Any, str]] = {}
 
 
+def _store_location(store: Any) -> Any:
+    """A path/dir that distinguishes this durable store from another one in the same home."""
+    try:
+        location = getattr(store, "db_path", None)
+    except Exception:
+        location = None
+    if location is None:
+        scope = getattr(store, "scope", None)
+        if scope is not None:
+            location = getattr(scope, "profile_dir", None)
+    if location is None:
+        try:
+            target = getattr(store, "_target", None)
+        except Exception:
+            target = None
+        if target is not None:
+            location = getattr(target, "profile_dir", None) or target
+    return location
+
+
 def _durable_scope_token(store: Any) -> Optional[str]:
-    """Deterministic registry-scope token for the durable store *store* (a handle, SessionDB or None)."""
+    """Deterministic registry-scope token for the durable store *store* (a Persistence handle, SessionDB or None).
+
+    The token covers the profile home AND the concrete store file/dir: two distinct stores in one
+    directory must not collide on the same session id (issue #180 C review nit).
+    """
     if store is None:
         return None
     try:
@@ -202,9 +227,23 @@ def _durable_scope_token(store: Any) -> Optional[str]:
         home_key = store_home_key(store)
     except Exception:
         home_key = None
-    if not home_key:
+    location = _store_location(store)
+    try:
+        loc = str(Path(location).expanduser().resolve(strict=False)) if location else ""
+    except Exception:
+        loc = str(location or "")
+    if not home_key and loc:
+        try:
+            from hermes_constants import hermes_home_key
+
+            path = Path(loc)
+            home_key = hermes_home_key(path.parent if path.suffix else path)
+        except Exception:
+            home_key = None
+    if not home_key and not loc:
         return None
-    return "store:" + hashlib.sha256(f"prepared-compaction-scope:{home_key}".encode("utf-8")).hexdigest()[:32]
+    identity = f"{home_key or ''}|{loc}"
+    return "store:" + hashlib.sha256(f"prepared-compaction-scope:{identity}".encode("utf-8")).hexdigest()[:32]
 
 
 def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
@@ -222,9 +261,12 @@ def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
         iface = writer_interface(getattr(compressor, "_persistence", None), getattr(compressor, "_session_db", None))
     except Exception:
         iface = None
-    if iface is not None:
-        token = _durable_scope_token(iface) or _durable_scope_token(getattr(compressor, "_persistence", None)) \
-            or _durable_scope_token(getattr(compressor, "_session_db", None))
+    # The durable scope token comes from the store identity whenever one is present — writer or
+    # reader handle, Persistence or SessionDB (issue #180 C review F4: a SessionDB-only agent has
+    # writer_interface None but still a durable identity). writer_interface only decides which
+    # object holds the in-memory fallback token.
+    for candidate in (iface, getattr(compressor, "_persistence", None), getattr(compressor, "_session_db", None)):
+        token = _durable_scope_token(candidate)
         if token:
             return token
     target = iface if iface is not None else compressor
@@ -483,9 +525,6 @@ def defer_for_running_prepared(
     if provider_overflow:
         return False
     compressor = getattr(agent, "context_compressor", None)
-    prepared = getattr(compressor, "prepared_compaction", None)
-    if not isinstance(prepared, PreparedCompaction) or not prepared.has_running_pass():
-        return False
     session_id = getattr(compressor, "_session_id", None) or getattr(agent, "session_id", None)
     if not isinstance(session_id, str) or not session_id:
         return False
@@ -494,6 +533,28 @@ def defer_for_running_prepared(
         working, _pruned, start, _end = plan_fn(messages)
     else:
         working, start = messages, 0
+    # Issue #180 D gateway topology: a compatible detached hygiene pass is already compressing
+    # this session's prefix. Preflight defers to it (no second summary/checkpoint); the live
+    # request either fits or defers in build_request_payload and waits on that pass.
+    try:
+        from agent.compression_lock_attestation import deferred_session, is_in_place_fenced
+        from agent.detached_compression import find_compatible_detached_pass
+
+        marker = deferred_session.get()
+        if (
+            marker is not None
+            and marker.session_id == getattr(agent, "session_id", None)
+            and marker.active()
+            and is_in_place_fenced(marker.holder)
+            and compressor is not None
+            and find_compatible_detached_pass(session_id, _registry_scope(compressor), working, start) is not None
+        ):
+            return True
+    except Exception:
+        pass
+    prepared = getattr(compressor, "prepared_compaction", None)
+    if not isinstance(prepared, PreparedCompaction) or not prepared.has_running_pass():
+        return False
     pending = prepared.matching_running_pass(working, session_id, start)
     if not isinstance(pending, _PendingPass):
         return False

@@ -264,7 +264,13 @@ def test_real_agent_wire_unfit_extra_body_refused_before_send_effects(tmp_path, 
         allow_finish.set()
         wait_until(lambda: cc.prepared_compaction._pending is None, what="prepared worker cleanup")
 
-    assert res1["compression_deferred"] and not res1["failed"]
+    # F6 contract: after the automatic continuation was consumed, a resumed request that still
+    # does not fit is an explicit terminal (retryable False, input retained), never soft-defer.
+    assert res1["failed"] and not res1.get("completed", False)
+    assert res1["failure_retryable"] is False
+    assert res1["retained"] == "new_input"
+    assert res1["automatic_continuation"] is False
+    assert res1["next_user_action"] == "compress_or_new"
     assert res1["api_calls"] == 0
     assert "pre_api_request" not in hooks
     recorded.assert_not_called()
@@ -515,7 +521,10 @@ def test_real_agent_wire_unfit_on_retry_refused_before_second_send(tmp_path, mon
         wait_until(lambda: cc.prepared_compaction._pending is None, what="prepared worker cleanup")
 
     assert provider_calls == 1, "oversized retry attempt 2 must be refused before provider send"
-    assert res1["compression_deferred"] and not res1["failed"]
+    # F6 contract: the guarded resumed request that still does not fit ends in the explicit terminal.
+    assert res1["failed"] and res1["failure_retryable"] is False
+    assert res1["retained"] == "new_input"
+    assert res1["automatic_continuation"] is False
 
 
 def test_no_duplicate_billing_while_pass_running_with_control(tmp_path, monkeypatch):

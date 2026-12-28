@@ -77,6 +77,7 @@ class GatewayTurnHygieneMixin:
         history: Any = None
         early_key: Optional[str] = None
         detached_holder: Optional[str] = None
+        hyg_msgs: Any = None
 
     @dataclasses.dataclass
     class _HygienePlan:
@@ -511,6 +512,30 @@ class GatewayTurnHygieneMixin:
                 )
                 deferred_session.set(job.marker)
                 register_detached_hygiene(self, session_key, job, attempt.future)
+                # Issue #180 D: publish this detached pass in the process-wide detached registry
+                # (same durable scope as the live turn's compressor) so a deferred turn can wait
+                # for a compatible holder, reload the committed transcript and continue once.
+                try:
+                    from agent.detached_compression import (
+                        build_detached_window,
+                        register_detached_compression_pass,
+                    )
+                    from agent.prepared_compaction import _registry_scope
+
+                    _hyg_engine = getattr(_agent, "context_compressor", None)
+                    _hyg_window = build_detached_window(_sid, getattr(attempt, "hyg_msgs", None) or [], _hyg_engine)
+                    if _hyg_window is not None and _hyg_engine is not None:
+                        register_detached_compression_pass(
+                            session_id=_sid, scope=_registry_scope(_hyg_engine), window=_hyg_window,
+                            holder=attempt.detached_holder, future=attempt.future,
+                            committed_probe=lambda _a=_agent, _sid=_sid: bool(
+                                getattr(_a, "_last_compaction_in_place", False)
+                                or getattr(_a, "session_id", _sid) != _sid
+                            ),
+                            cancelled_probe=lambda _f=fence: bool(getattr(_f, "is_cancelled", False)),
+                        )
+                except Exception as _detached_reg_err:
+                    logger.debug("detached hygiene pass not published for waiters: %s", _detached_reg_err)
                 raise exc
             _log_suffix = (
                 " — the watermark-fenced worker keeps its commit admission and the summary "
@@ -832,6 +857,8 @@ class GatewayTurnHygieneMixin:
         from agent.conversation_compression import CompressionCommitFence
         _hyg_agent, _hyg_session_db = await self._hmwa_hygiene_build_agent(_hyg_model, _hyg_runtime, session_entry)
         attempt.agent = _hyg_agent
+        # The detached pass's planned window is computed from these exact messages (issue #180 D).
+        attempt.hyg_msgs = list(_hyg_msgs)
         try:
             # Hygiene owns the session binding, so prefer in-place compaction over minting a
             # continuation child. Without a SessionDB this stays False.
