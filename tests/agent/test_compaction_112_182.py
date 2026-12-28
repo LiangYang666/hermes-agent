@@ -169,7 +169,7 @@ def test_explicit_native_checkpoint_dispatches_before_text_worker_release(monkey
 
     agent = _make_agent(responses_create=fake_create, messages=_messages())
     gate = threading.Event()
-    _pending, thread, msgs = _blocked_pending(agent, gate)
+    pending, thread, msgs = _blocked_pending(agent, gate)
     started = time.monotonic()
     try:
         verdict, summary_calls = _run_post_tool(agent, msgs, monkeypatch=monkeypatch)

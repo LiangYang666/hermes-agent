@@ -557,6 +557,55 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             patch_session_model_config(holder, session_id, dict(patch))
 
+    def claim_prepared_compaction(
+        self, session_id: SessionId, key: str, token: str, window_key: str,
+        payload: Mapping[str, Any], now: float, ttl: float,
+    ) -> bool:
+        holder = self._store.holder()
+        outcome = {"won": False}
+
+        def update(current: Any) -> Any:
+            if (
+                isinstance(current, dict)
+                and current.get("token") != token
+                and current.get("status") == "running"
+            ):
+                expires = current.get("expires_at")
+                if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > now:
+                    return current  # another live worker owns this session's prepared pass
+            outcome["won"] = True
+            return {
+                "token": token, "status": "running", "session_id": str(session_id),
+                "window": window_key, "expires_at": float(now) + max(1.0, float(ttl)),
+                "started_at": float(now), "payload": dict(payload),
+            }
+
+        with refusals(holder, session_id):
+            written = update_conversation_model_config_value(holder, session_id, key, update)
+        return bool(written is not None and outcome["won"])
+
+    def finish_prepared_compaction(
+        self, session_id: SessionId, key: str, token: str,
+        record: Optional[Mapping[str, Any]], now: float,
+    ) -> bool:
+        holder = self._store.holder()
+        outcome = {"done": False}
+
+        def update(current: Any) -> Any:
+            if not (isinstance(current, dict) and current.get("token") == token):
+                return current  # released/replaced by another run; never overwrite it
+            outcome["done"] = True
+            if record is None:
+                return None
+            merged = dict(record)
+            merged["token"] = token
+            merged["updated_at"] = float(now)
+            return merged
+
+        with refusals(holder, session_id):
+            written = update_conversation_model_config_value(holder, session_id, key, update)
+        return bool(outcome["done"])
+
     def patch_model_config_at_tip(self, session_id: SessionId, patch: Mapping[str, Any]) -> SessionId:
         holder = self._store.holder()
         tip = session_id

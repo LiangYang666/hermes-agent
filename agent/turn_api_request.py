@@ -195,7 +195,10 @@ def build_request_payload(
     if deferred_pressure is not None:
         if not one_shot_cap:  # middleware may lower the cap of this request only
             note_output_reserve(agent, max(planned_reserve, _output_reserve(agent, api_kwargs)))
-        if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
+        # #180 B: the final fit veto applies to EVERY main-turn build, not only while a
+        # deferred marker happens to be active. A same-history retry that made no progress
+        # cannot skip the check; an unknown output reserve is never treated as zero.
+        if not _final_request_fits(agent, api_kwargs, deferred_pressure):
             raise RequestDeferred(agent.session_id)
     from agent.prompt_cache_clock import record_attempt_sent
     record_attempt_sent(agent, api_kwargs)
@@ -253,6 +256,45 @@ def build_api_request(
                 type(agent.client).__name__,
             )
     return built
+
+
+def _final_request_fits(agent: Any, payload: Any, pressure: Any) -> bool:
+    """Final pre-send fit check (#180 B): window known, output reserve proven (never zero by
+    default), wire estimate valid, and pressure floor + reserve inside the model window."""
+    from agent.chat_completion_helpers import estimate_request_context_tokens
+    from agent.compaction.conversation_compression_deadline import request_exceeds_model_window
+    from agent.compaction.decision import effective_output_reserve
+
+    if not isinstance(payload, dict) or type(pressure) is not int or pressure < 0:
+        return False
+    body = sent_body(payload)
+    wire = estimate_request_context_tokens([body[key] for key in _INPUT_KEYS if key in body])
+    configured = effective_output_reserve(agent)
+    payload_reserve = _output_reserve(agent, payload)
+    if wire <= 0:
+        return False
+    if configured is None and payload_reserve <= 0:
+        # Unknown output reserve is never treated as zero when the final fit is material.
+        # A standalone build (no turn in flight) must prove reserve and is refused when it
+        # is unknown. Inside a turn the wire estimate is the fresh truth: a request whose
+        # wire estimate is still near/over threshold cannot prove fit and is refused; a
+        # tiny request is not re-blocked by a stale pre-compression pressure estimate.
+        if not str(getattr(agent, "_current_turn_id", "") or ""):
+            return False
+        # Inside a turn assume a conservative non-zero reserve (never treat unknown as 0):
+        # 10% of the window, clamped to 256..4096 tokens. This preserves tiny legacy windows
+        # while still refusing requests whose wire estimate plus a real reserve is too big.
+        window = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+        if not isinstance(window, (int, float)) or isinstance(window, bool) or window <= 0:
+            return False
+        fallback_reserve = int(max(256.0, min(4096.0, float(window) * 0.1)))
+        return wire + fallback_reserve <= int(window) and (
+            request_exceeds_model_window(agent, wire + fallback_reserve) is False
+        )
+    reserve = max(configured or 0, payload_reserve)
+    return wire + reserve <= int(getattr(getattr(agent, "context_compressor", None), "context_length", 0) or 0) and (
+        request_exceeds_model_window(agent, wire + reserve) is False
+    )
 
 
 def _deferred_marker_active(agent: Any) -> bool:
@@ -315,9 +357,24 @@ def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> di
     from hermes_cli.middleware import RequestBlocked, SdkMiddlewareError
 
     if isinstance(exc, RequestDeferred):
+        # #180 D: a compatible in-process prepared pass that finishes within the bounded
+        # deadline lets the accepted turn continue its unsent step automatically (one forced
+        # preflight splices the summary, then the same step is rebuilt and sent once).
+        if not bool(getattr(agent, "_continuation_armed_this_turn", False)):
+            from agent.deferred_continuation import arm_continuation, wait_for_compatible_prepared_pass
+
+            outcome = wait_for_compatible_prepared_pass(agent, state.messages)
+            if outcome.get("ready"):
+                arm_continuation(agent, state)
+                return None
+        else:
+            outcome = {"reason": "already_continued"}
         refund_unsent_api_attempt(agent, state)
         agent._persist_session(state.messages, state.conversation_history)
-        return _compression_deferred_result(agent, state.messages, state.api_call_count)
+        return _compression_deferred_result(
+            agent, state.messages, state.api_call_count,
+            reason=str(outcome.get("reason") or "lock"),
+        )
     if isinstance(exc, SdkMiddlewareError):
         state.failed = True
 

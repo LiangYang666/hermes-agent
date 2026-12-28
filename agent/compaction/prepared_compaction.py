@@ -59,6 +59,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
@@ -100,6 +101,71 @@ _SUMMARY_CALL_TELEMETRY = (
 # The session row's ``model_config`` key a closed chat's completed summary is saved under.
 SAVED_SUMMARY_KEY = PREPARED_SUMMARY_MODEL_CONFIG_KEY
 _SAVED_VERSION = 1
+# Durable per-session ownership of the single prepared pass (issue #180 C): one worker and
+# one summary per session even when two independent handles share the same durable store.
+PREPARED_CLAIM_KEY = "_prepared_compaction_claim"
+_PREPARED_CLAIM_TTL_SECONDS = 600.0
+
+
+def _durable_claims_supported(compressor: Any) -> bool:
+    try:
+        resolve = getattr(compressor, "_store_interface", None)
+        store = resolve() if callable(resolve) else None
+        return store is not None and callable(
+            getattr(getattr(store, "sessions", None), "claim_prepared_compaction", None)
+        )
+    except Exception:
+        return False
+
+
+def _claim_prepared_window(compressor: Any, window: "_Window") -> tuple[Optional[tuple[str, str]], bool]:
+    """Claim the durable prepared-pass slot for *window*.
+
+    Returns ``(claim, managed)``: ``managed`` is False when this store has no durable claim
+    verb (legacy/embedded hosts keep per-compressor behavior); when managed, ``claim`` is
+    ``(token, window_key)`` only for the single winning handle and None for a loser.
+    """
+    if not _durable_claims_supported(compressor):
+        return None, False
+    token = uuid.uuid4().hex
+    identity_digest = hashlib.sha256(
+        "\x1f".join(f"{s}|{u or ''}|{d}" for s, u, d in window.identities).encode("utf-8")
+    ).hexdigest()[:32]
+    window_key = f"{window.compress_start}:{window.compress_end}:{identity_digest}"
+    now = time.time()
+    wrote = compressor._durable_write(
+        "claim_prepared_compaction", "prepared claim", PREPARED_CLAIM_KEY, token, window_key,
+        {"start": window.compress_start, "end": window.compress_end}, now, _PREPARED_CLAIM_TTL_SECONDS,
+    )
+    if not wrote:
+        return None, False
+    found, current = compressor._durable_read(
+        "get_session_model_config_value", "prepared claim", None, None, PREPARED_CLAIM_KEY,
+    )
+    if (
+        found and isinstance(current, dict)
+        and current.get("token") == token and current.get("status") == "running"
+    ):
+        return (token, window_key), True
+    return None, True
+
+
+def _finish_prepared_claim(
+    compressor: Any, claim: Optional[tuple[str, str]], entry: Optional[PreparedSummary],
+) -> None:
+    if claim is None:
+        return
+    token, window_key = claim
+    record: Optional[dict[str, Any]] = None
+    if entry is not None:
+        record = {"status": "completed", "window": window_key, "saved_summary": _saved_row(entry)}
+    try:
+        compressor._durable_write(
+            "finish_prepared_compaction", "prepared claim finish", PREPARED_CLAIM_KEY,
+            token, record, time.time(),
+        )
+    except Exception:
+        logger.debug("prepared compaction: durable claim finish failed", exc_info=True)
 
 # Per message: (structure, durable uid or None, text digest).
 _Identity = tuple[str, Optional[str], str]
@@ -159,6 +225,8 @@ class _PendingPass:
         self.cancel_reason = "superseded"  # set by whoever cancels first; the pass records it
         self.on_progress: Optional[Callable[[], None]] = None
         self.on_reading: Optional[Callable[[float], None]] = None
+        self.durable_claim: Any = None
+        self.durable_finish: Optional[Callable[[Any], None]] = None
 
     def cancel(self, reason: str) -> None:
         if not self.cancelled.is_set():
@@ -770,8 +838,17 @@ class PreparedCompaction:
                 return None
             focus = worker._derive_auto_focus_topic(working)
             window = _Window(compressor._session_id, start, end, prefix_identities(working, end))
+            # #180 C: two handles on the same durable store+session must start ONE pass.
+            claim, claim_managed = _claim_prepared_window(compressor, window)
+            if claim_managed and claim is None:
+                logger.info(
+                    "prepared compaction: skipped session=%s window=%d-%d (claim held by another handle)",
+                    window.session_id, start, end,
+                )
+                return None
             # Never queue threads that retain transcripts while every slot is busy.
             if not _slots.acquire(blocking=False):
+                _finish_prepared_claim(compressor, claim, None)
                 if self._busy_window != (window.session_id, start, end):  # count refused passes, not tool batches
                     self._busy_window = (window.session_id, start, end)
                     _record("skipped_busy", origin=origin)
@@ -779,8 +856,13 @@ class PreparedCompaction:
             with self._lock:
                 if self._pending is not None or self._entry is not None:
                     _slots.release()
+                    _finish_prepared_claim(compressor, claim, None)
                     return None
                 token = self._pending = _PendingPass(window)
+                token.durable_claim = claim
+                token.durable_finish = (
+                    lambda entry, _c=compressor, _cl=claim: _finish_prepared_claim(_c, _cl, entry)
+                )
             # The pass summarizes the window's ORIGINAL rows and writes nothing: the splicing compaction
             # archives what it replaces once its summary is adopted (summarize first, archive after).
             from agent.compaction.attempt import summary_view
@@ -804,6 +886,12 @@ class PreparedCompaction:
                         self._pending = None
                 token.done.set()
                 _slots.release()
+                finish = getattr(token, "durable_finish", None)
+                if callable(finish):
+                    try:
+                        finish(None)
+                    except Exception:
+                        pass
             logger.debug("prepared compaction: maybe_prepare failed", exc_info=True)
             _record("internal_error", origin=origin, failure_class="exception")
             return None
@@ -866,6 +954,12 @@ class PreparedCompaction:
                         self._retry_after = max(
                             worker._summary_failure_cooldown_until, time.monotonic() + _FAILED_PASS_BACKOFF_SECONDS,
                         )
+            finish_claim = getattr(token, "durable_finish", None)
+            if callable(finish_claim):
+                try:
+                    finish_claim(entry)
+                except Exception:
+                    logger.debug("prepared compaction: durable claim finish failed", exc_info=True)
             token.done.set()
             _slots.release()
             _record(
