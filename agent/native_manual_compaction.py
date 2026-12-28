@@ -208,15 +208,30 @@ def _checkpoint_fit(agent: Any, resp_kwargs: dict[str, Any]) -> tuple[bool, dict
 
 
 _TOOL_RESULT_LIMITS = (4000, 1000, 400, 120)
+# Marker prefix of a bounded tool result; rows already bounded are never bounded again (issue #180 A).
+_OMITTED_MARKER_PREFIX = "[... tool result omitted "
 
 
-def bound_tool_results(messages: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], int, int]:
-    """A bounded representation of oversized tool results for the checkpoint request only.
+def is_bounded_tool_result(content: Any) -> bool:
+    """True when *content* is already a bounded tool-result representation (never re-elide it)."""
+    return isinstance(content, str) and _OMITTED_MARKER_PREFIX in content[:400]
+
+
+def bound_tool_results(
+    messages: list[dict[str, Any]], limit: int, *, session_id: Optional[str] = None, archive: bool = False,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """A bounded representation of oversized tool results for a checkpoint request / adoption.
 
     Tool calls and their results stay paired (only a ``role == "tool"`` body is shortened, its
     ``tool_call_id`` untouched); the elided middle is replaced by an explicit marker stating how
-    many characters were omitted and that the full output is preserved in the local transcript
-    (so it remains recoverable). Returns ``(messages, trimmed_count, elided_chars)``.
+    many characters were omitted and that the full output stays recoverable.
+
+    With ``archive=True`` (issue #180 A — the representation adopted for the checkpoint and every
+    later request), the full original is first written byte-verified to ``cache/pruned/`` with
+    :func:`tools.results.write_pruned_original` and the marker carries the archive sentinel so the
+    model can call ``read_file`` on it instead of re-running the tool. A row whose archive write
+    fails is left whole (never elided without a recoverable original). Returns
+    ``(messages, trimmed_count, elided_chars)``.
     """
     out: list[dict[str, Any]] = []
     trimmed = elided_chars = 0
@@ -224,16 +239,34 @@ def bound_tool_results(messages: list[dict[str, Any]], limit: int) -> tuple[list
         if (
             isinstance(message, dict) and message.get("role") == "tool"
             and isinstance(message.get("content"), str) and len(message["content"]) > limit
+            and not is_bounded_tool_result(message["content"])
         ):
             content = message["content"]
             head = max(0, limit // 2)
             tail = max(0, limit - head)
             elided = len(content) - head - tail
+            pointer = ""
+            stub = ""
+            if archive:
+                from tools.results import _with_pointer, write_pruned_original
+
+                archived = write_pruned_original(
+                    content, str(session_id or "session"),
+                    str(message.get("tool_name") or "tool"), str(message.get("tool_call_id") or ""),
+                )
+                if archived is None:
+                    out.append(message)  # no recoverable copy: keep the original whole
+                    continue
+                stub = archived[1]
+                pointer = f"\n[... read the archived full output with read_file: {stub} ...]\n"
             marker = (
                 f"\n[... tool result omitted {elided} chars to keep the compaction request within the "
-                "context window; the full output stays in the local transcript and is recoverable ...]\n"
+                "context window; the full output stays recoverable"
+                + pointer + " ...]\n"
             )
             body = content[:head] + marker + (content[-tail:] if tail else "")
+            if archive:
+                body = _with_pointer(body, stub)
             bounded = dict(message)
             bounded["content"] = body
             out.append(bounded)
@@ -388,6 +421,7 @@ def try_native_manual_compaction(
             api_messages = prepare_fn(api_messages)
         resp_kwargs = _build_payload(api_messages)
         route_key = _route_identity(agent) if automatic else None
+        adopted_bounded: Optional[list[dict[str, Any]]] = None
         if automatic:
             import time as _time
 
@@ -396,6 +430,7 @@ def try_native_manual_compaction(
             decision.update({k: v for k, v in fit_info.items() if k != "reason"})
             if not fits:
                 trimmed_total = elided_total = 0
+                session_id = str(getattr(agent, "session_id", None) or "session")
                 for limit in _TOOL_RESULT_LIMITS:
                     bounded, trimmed_n, elided_n = bound_tool_results(messages, limit)
                     if not trimmed_n:
@@ -405,13 +440,31 @@ def try_native_manual_compaction(
                         bounded_api = prepare_fn(bounded_api)
                     candidate = _build_payload(bounded_api)
                     fits, fit_info = _checkpoint_fit(agent, candidate)
-                    if fits:
-                        resp_kwargs = candidate
-                        trimmed_total, elided_total = trimmed_n, elided_n
-                        decision.update({k: v for k, v in fit_info.items() if k != "reason"})
-                        break
+                    if not fits:
+                        continue
+                    # The bounded representation is what the checkpoint request carries AND what the
+                    # transcript keeps afterward (issue #180 A): archive every elided original first
+                    # (sentinel = read_file back path), then re-prove fit with the archived body.
+                    adopted, archived_n, archived_elided = bound_tool_results(
+                        messages, limit, session_id=session_id, archive=True,
+                    )
+                    if archived_n:
+                        archived_api = ([{"role": "system", "content": sys_prompt}] if sys_prompt else []) + adopted
+                        if callable(prepare_fn):
+                            archived_api = prepare_fn(archived_api)
+                        archived_candidate = _build_payload(archived_api)
+                        fits, fit_info = _checkpoint_fit(agent, archived_candidate)
+                        if not fits:
+                            continue
+                        candidate, bounded, trimmed_n, elided_n = archived_candidate, adopted, archived_n, archived_elided
+                    resp_kwargs = candidate
+                    trimmed_total, elided_total = trimmed_n, elided_n
+                    adopted_bounded = bounded
+                    decision.update({k: v for k, v in fit_info.items() if k != "reason"})
+                    break
                 decision["trimmed_tool_results"] = trimmed_total
                 decision["elided_chars"] = elided_total
+                decision["bounded_adopted"] = adopted_bounded is not None
             if not fits:
                 decision["wait_ms"] = int((_time.monotonic() - _fit_started) * 1000)
                 decision["commit_outcome"] = "not_sent"
@@ -501,7 +554,7 @@ def try_native_manual_compaction(
             _note("route_changed")
             return None
 
-        compacted = _build_compacted_messages(messages, compaction_items)
+        compacted = _build_compacted_messages(adopted_bounded if adopted_bounded is not None else messages, compaction_items)
         compressor = agent.context_compressor
         if callable(check_stale):
             check_stale(compressor)

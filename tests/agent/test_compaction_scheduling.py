@@ -367,7 +367,8 @@ def test_ac2_in_flight_blocks_second_background_pass_but_sync_can_take_it():
 
 def test_ac2_at_most_one_escalation_per_history_key():
     from agent.turn_api_request import (
-        RequestCompactionNeeded, _maybe_require_presend_compaction, begin_forced_preflight,
+        RequestCompactionNeeded, RequestOverBudgetTerminal, _maybe_require_presend_compaction,
+        begin_forced_preflight,
     )
 
     agent = _site_agent(
@@ -383,8 +384,12 @@ def test_ac2_at_most_one_escalation_per_history_key():
     assert first.value.decision.action == "sync"
     assert agent._compaction_escalated_key
 
-    # Same history key: one escalation only, never a loop.
-    _maybe_require_presend_compaction(agent, api_messages, payload)
+    # Same history key: one escalation only, never a loop. Issue #180 B: the latch suppresses the
+    # duplicate work, never the fit check — this payload is still over the window, so it is refused
+    # with an explicit terminal instead of being returned for send.
+    with pytest.raises(RequestOverBudgetTerminal) as second:
+        _maybe_require_presend_compaction(agent, api_messages, payload)
+    assert second.value.decision.action == "sync"
 
     # A different history may escalate once more.
     with pytest.raises(RequestCompactionNeeded):

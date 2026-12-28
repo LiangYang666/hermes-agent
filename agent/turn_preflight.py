@@ -229,11 +229,21 @@ def run_preflight_compression(
             reattach_undispatched_steer_rows,
         )
         _detached_steers = detach_undispatched_steer_rows(agent, v.messages)
+        _forced_compression_kwargs: dict[str, Any] = {}
+        if _forceful:
+            _forced_compression_kwargs["bypass_cooldown"] = True
+            # A forced escalation from the final pre-send check may adopt a compatible, ready
+            # prepared summary (no summary model call) instead of writing a fresh one (issue #180 D).
+            if (
+                _forced_escalation and not provider_overflow_preflight
+                and accepts_keyword_argument(agent._compress_context, "prefer_prepared")
+            ):
+                _forced_compression_kwargs["prefer_prepared"] = True
         try:
             v.messages, v.active_system_prompt = agent._compress_context(
                 v.messages, system_message, approx_tokens=request_pressure_tokens,
                 task_id=effective_task_id, trigger="pre_api",
-                **({"bypass_cooldown": True} if _forceful else {}),
+                **_forced_compression_kwargs,
             )
             if is_interrupt_requested(agent):
                 # Stop wins: a pass cut short by Stop proves nothing (even if a timeout raced

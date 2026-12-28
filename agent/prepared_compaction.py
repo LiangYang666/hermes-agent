@@ -192,12 +192,29 @@ _READY_SUMMARIES_MAX_KEYS = 64
 _SCOPE_FALLBACKS: dict[int, tuple[Any, str]] = {}
 
 
+def _durable_scope_token(store: Any) -> Optional[str]:
+    """Deterministic registry-scope token for the durable store *store* (a handle, SessionDB or None)."""
+    if store is None:
+        return None
+    try:
+        from persistence_assembly import store_home_key
+
+        home_key = store_home_key(store)
+    except Exception:
+        home_key = None
+    if not home_key:
+        return None
+    return "store:" + hashlib.sha256(f"prepared-compaction-scope:{home_key}".encode("utf-8")).hexdigest()[:32]
+
+
 def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
     """A token shared by every compressor bound to the same durable session storage.
 
-    The token is stamped on the storage handle itself (or the compressor when it has no
-    handle), so two agents of one session share it while an unrelated in-memory instance gets
-    its own fresh token (no id-reuse collisions across agents/tests).
+    The token is derived from the durable storage identity (the profile home key of the store
+    the writer handle belongs to) plus the session id in the registry key, so two agents holding
+    independent handles on one store share it (issue #180 C), while another store with the same
+    session id (a different profile/home) does not. Without a durable handle the compressor object
+    itself is the fallback, so unrelated in-memory instances never share a candidate.
     """
     try:
         from agent.agent_init_session import writer_interface
@@ -205,6 +222,11 @@ def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
         iface = writer_interface(getattr(compressor, "_persistence", None), getattr(compressor, "_session_db", None))
     except Exception:
         iface = None
+    if iface is not None:
+        token = _durable_scope_token(iface) or _durable_scope_token(getattr(compressor, "_persistence", None)) \
+            or _durable_scope_token(getattr(compressor, "_session_db", None))
+        if token:
+            return token
     target = iface if iface is not None else compressor
     token = getattr(target, "_prepared_compaction_scope", None)
     if isinstance(token, str) and token:

@@ -53,9 +53,16 @@ def test_fit_uses_bedrock_cap_and_input_keys():
 
 
 def test_uncapped_route_never_reuses_an_earlier_route_reservation():
+    # Issue #180 A/B: an uncapped payload carries no cap, and a reservation recorded on the
+    # compressor for another route is neither reused nor treated as zero. The reserve is unknown
+    # here (no noted request, no agent.max_tokens), so fit cannot be proven and the check is closed.
     agent = _fit_agent(32_768, stale_reserve=65_535)
-    assert deferred_request_fits(agent, {"messages": _USER}, 77)
+    assert not deferred_request_fits(agent, {"messages": _USER}, 77)
     assert not deferred_request_fits(agent, {"messages": _USER}, 40_000)
+    # The agent's own configured output cap IS the reserve used for an uncapped payload.
+    agent.max_tokens = 1024
+    assert deferred_request_fits(agent, {"messages": _USER}, 77)
+    assert not deferred_request_fits(agent, {"messages": _USER}, 32_768 - 1024 + 1)
 
 
 def _run_marked(agent, marker):
