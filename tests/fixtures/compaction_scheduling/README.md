@@ -106,6 +106,12 @@ plus an **unknown** reserve. Every case is checked against the *captured* reques
 | `expectations_179.baseline.json` | Pre-#179 behaviour: soft defer, `error` on the deferred result, settled `failed`, 0 checkpoint requests, no structured status. On this fixed branch all 10 baseline checks fail (exit 1), proving the changed behaviour. |
 | `driver_179.py` | Runs the sweep + precedence + settlement + status checks, one JSON line per check, non-zero exit on failure. |
 
+Run it from any directory, with or without a personal `~/.hermes/config.yaml`: every case builds
+its agent **inside** a temporary `HERMES_HOME` whose config enables compression with
+`prepare_ahead: true` (the boundary sweep asserts the background branch), and the background
+prepared pass is awaited deterministically before `background_summaries` is read. An ambient
+config with compression disabled or prepared passes off therefore cannot change the result.
+
 ```bash
 cd /path/to/hermes-agent-111-compaction
 PYTHONPATH=$PWD /Users/liang/Project/hermes-agent/.venv/bin/python \

@@ -133,10 +133,13 @@ def _emit_compaction_terminal(agent: Any, *, committed: bool) -> None:
     run = current(agent)
     compaction = None
     if run is not None:
+        if run.terminal:
+            return  # one terminal edge per run: a second lifecycle's edge is noise
+        effective = getattr(agent, "_last_compression_method", None)
         compaction = (
-            run.mark("completed", adopted=True, retained="turn")
+            run.mark("completed", adopted=True, retained="turn", method=effective)
             if committed
-            else run.mark("cancelled", retained="turn", retryable=True)
+            else run.mark("cancelled", retained="turn", retryable=True, method=effective)
         )
     if compaction is not None and callable(emit_kind):
         with _swallow('status_callback error in compaction completion', exc_info=True):
@@ -187,6 +190,8 @@ CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE = (
 )
 
 # Formatted from the same constants the emission sites use, so noise-filter tests exercise the ACTUAL wording.
+from agent.compaction_status import routine_status_samples as _routine_compaction_status_samples
+
 ROUTINE_COMPRESSION_STATUS_SAMPLES = (
     COMPACTION_STATUS, COMPACTION_HEARTBEAT_STATUS, COMPACTION_DONE_STATUS, COMPACTION_ABORTED_STATUS,
     PRE_API_COMPRESSION_STATUS_TEMPLATE.format(tokens=123456),
@@ -196,6 +201,9 @@ ROUTINE_COMPRESSION_STATUS_SAMPLES = (
     COMPRESSION_RETRY_MESSAGES_STATUS_TEMPLATE.format(before=30, after=12),
     COMPRESSION_RETRY_TOKENS_STATUS_TEMPLATE.format(before=250000, after=120000),
     COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE.format(new_ctx=120000, old_ctx=250000),
+    # Issue #179 structured status wording (agent/compaction_status.py) rides the same status
+    # channel; every phase remains routine progress, silent on chat surfaces.
+    *_routine_compaction_status_samples(),
 )
 
 
@@ -3751,7 +3759,7 @@ def _run_summary_phase(
             agent, messages, attempt_id=attempt.seed["attempt_id"], trigger=attempt.seed["trigger_source"],
             approx_tokens=approx_tokens, focus_topic=focus_topic)
         compressed = _run_summary_dispatch(
-            agent, messages, wrap_compress_with_native_manual(agent, compress_fn, system_message=system_message, force=force, focus_topic=focus_topic, check_stale=_raise_if_stale_attempt),
+            agent, messages, wrap_compress_with_native_manual(agent, compress_fn, system_message=system_message, force=force, focus_topic=focus_topic, check_stale=_raise_if_stale_attempt, trigger=attempt.seed.get("trigger_source")),
             compress_kwargs, commit_fence=commit_fence, attempt_generation=attempt.generation, hard_cancel_event=hard_cancel_event, snapshot=messages_before_compression, attempt=attempt)
     except AuxiliaryExplicitCancellation:
         try:
@@ -3897,7 +3905,7 @@ def _refresh_main_credential(agent: Any) -> None:
 
 def _announce_compression_start(
     agent: Any, *, message_count: int, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool,
-    deferred: bool, lifecycle: Optional[CompactionLifecycle] = None,
+    deferred: bool, lifecycle: Optional[CompactionLifecycle] = None, trigger: Optional[str] = None,
 ) -> CompactionLifecycle:
     """Log the attempt, emit the (engine-customisable) compacting status, return the lifecycle.
     Called only after the durable lease and admission checks passed, so a contended/stale
@@ -3913,11 +3921,15 @@ def _announce_compression_start(
             message_count=message_count, model=agent.model, focus_topic=focus_topic,
         )
     from agent.compaction_status import begin, current
-    from agent.native_manual_compaction import automatic_native_checkpoint_eligible
+    from agent.native_manual_compaction import native_checkpoint_expected
 
     method = "local_summary"
-    if not force and automatic_native_checkpoint_eligible(agent):
+    if native_checkpoint_expected(agent, force=force, focus_topic=focus_topic, trigger=trigger):
         method = "native_checkpoint"
+    try:
+        agent._last_compression_method = method
+    except Exception:
+        pass
     run = current(agent)
     if run is None or run.terminal:
         run = begin(agent, method=method, emit=False)
@@ -4077,6 +4089,7 @@ def compress_context(
     lifecycle = _announce_compression_start(
         agent, message_count=_pre_msg_count, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force,
         deferred=defer_context_engine_notification, lifecycle=lifecycle,
+        trigger=attempt.seed.get("trigger_source"),
     )
     # After the announce: an expired token's refresh is a blocking network call. Before the probe and summary call.
     try:

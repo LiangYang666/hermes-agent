@@ -138,6 +138,7 @@ class PreparedSummary(_Window):
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
     restored: bool = field(default=False, compare=False)  # loaded from the session row a closed agent saved it on
     revision: Optional[tuple] = field(default=None, compare=False)  # conversation revision when planned (stale guard)
+    published_at: float = field(default=0.0, compare=False)  # monotonic time it entered the ready registry
 
 
 class _PendingPass:
@@ -181,6 +182,14 @@ class _PendingPass:
 _RUNNING_PASSES: dict[tuple, list["_PendingPass"]] = {}
 _READY_SUMMARIES: dict[tuple, list["PreparedSummary"]] = {}
 _REGISTRY_LOCK = threading.Lock()
+# Bounds on the process-wide ready table: a long-lived gateway must not keep one summary text per
+# session that ever published one. Entries older than the TTL are dropped, and the oldest keys
+# are evicted past the cap (every publish/take prunes under the registry lock).
+_READY_SUMMARY_TTL_SECONDS = 600.0
+_READY_SUMMARIES_MAX_KEYS = 64
+# Fallback scope tokens for compressors that cannot hold the attribute (a slotted custom engine):
+# cached here (strong ref beside the token so an id cannot be recycled onto a different object).
+_SCOPE_FALLBACKS: dict[int, tuple[Any, str]] = {}
 
 
 def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
@@ -204,7 +213,16 @@ def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
     try:
         setattr(target, "_prepared_compaction_scope", token)
     except Exception:
-        pass
+        # The engine cannot hold the attribute (slotted/custom): keep the same fallback token
+        # for this exact object so registry lookups stay stable (a fresh uuid per call would
+        # disable cross-state reuse and leak a new key on every publish).
+        with _REGISTRY_LOCK:
+            cached = _SCOPE_FALLBACKS.get(id(target))
+            if cached is not None and cached[0] is target:
+                return cached[1]
+            _SCOPE_FALLBACKS[id(target)] = (target, token)
+            while len(_SCOPE_FALLBACKS) > _READY_SUMMARIES_MAX_KEYS:
+                _SCOPE_FALLBACKS.pop(next(iter(_SCOPE_FALLBACKS)))
     return token
 
 
@@ -246,7 +264,28 @@ def _running_for_session(session_id: str, scope: Any) -> list["_PendingPass"]:
         ]
 
 
+def _prune_ready_locked(now: float) -> None:
+    """Drop expired ready summaries and evict the oldest keys past the cap (caller holds the lock)."""
+    for key, entries in list(_READY_SUMMARIES.items()):
+        fresh = [
+            entry for entry in entries
+            if entry.published_at and now - entry.published_at <= _READY_SUMMARY_TTL_SECONDS
+        ]
+        if fresh:
+            _READY_SUMMARIES[key] = fresh
+        else:
+            _READY_SUMMARIES.pop(key, None)
+    while len(_READY_SUMMARIES) > _READY_SUMMARIES_MAX_KEYS:
+        oldest = min(
+            _READY_SUMMARIES, key=lambda name: max(entry.published_at for entry in _READY_SUMMARIES[name]),
+        )
+        _READY_SUMMARIES.pop(oldest, None)
+
+
 def _publish_ready(entry: "PreparedSummary", scope: Any) -> None:
+    now = time.monotonic()
+    if not entry.published_at:
+        entry = replace(entry, published_at=now)
     key = _registry_key(entry.session_id, scope)
     with _REGISTRY_LOCK:
         entries = _READY_SUMMARIES.setdefault(key, [])
@@ -258,6 +297,7 @@ def _publish_ready(entry: "PreparedSummary", scope: Any) -> None:
         ]
         entries.append(entry)
         _READY_SUMMARIES[key] = entries[-4:]
+        _prune_ready_locked(now)
 
 
 def _compatible_running(
@@ -276,6 +316,7 @@ def _take_ready(
     """Pop the compatible completed summary another state published, dropping stale ones."""
     key = _registry_key(session_id, scope)
     with _REGISTRY_LOCK:
+        _prune_ready_locked(time.monotonic())
         entries = list(_READY_SUMMARIES.get(key, ()))
     kept: list["PreparedSummary"] = []
     match: Optional[PreparedSummary] = None
@@ -326,6 +367,31 @@ def _revision_of(compressor: Any, session_id: str) -> Optional[tuple]:
         return tuple(rev.as_tuple()) if hasattr(rev, "as_tuple") else None
     except Exception:
         return None
+
+
+def _revision_stale(planned: Optional[tuple], current: Optional[tuple]) -> bool:
+    """True when *current* shows a change the summary planned at *planned* cannot cover.
+
+    The store revision is ``(lineage_ids, active_count, max_active_id, transcript_revision)``.
+    Appends past the rows a summary covers are the harmless tail every splice preserves verbatim
+    (issue #179 §C "preserve later tool results exactly once"), so a pure growth is NOT stale.
+    Rows removed/rewound (count or max id dropped), a changed lineage, or an in-place rewrite of
+    the same rows (same count/id, bumped transcript revision) are stale. An opaque revision
+    shape falls back to strict inequality.
+    """
+    if planned is None or current is None or planned == current:
+        return False
+    if len(planned) != 4 or len(current) != 4:
+        return True
+    p_ids, p_count, p_max, p_tx = planned
+    c_ids, c_count, c_max, c_tx = current
+    if tuple(p_ids) != tuple(c_ids):
+        return True
+    if c_count < p_count or c_max < p_max:
+        return True  # rows removed (rewound, undo, compaction)
+    if c_count == p_count and c_max == p_max and c_tx != p_tx:
+        return True  # in-place rewrite of the covered rows
+    return False
 
 
 def _message_identity(msg: Any) -> _Identity:
@@ -788,10 +854,6 @@ class PreparedCompaction:
         )
         if reason is None and entry is not None:
             reason = _mismatch(entry, messages, session_id, start)
-            if reason is None and entry.revision is not None and compressor is not None:
-                current_rev = _revision_of(compressor, session_id)
-                if current_rev is not None and current_rev != entry.revision:
-                    reason = _Miss("stale_revision", "a newer conversation revision exists")
         waited = None
         try:
             if eligible and (entry is None or reason is not None):
@@ -817,8 +879,8 @@ class PreparedCompaction:
             if reason is None and entry is not None:
                 if entry.revision is not None and compressor is not None:
                     current_rev = _revision_of(compressor, session_id)
-                    if current_rev is not None and current_rev != entry.revision:
-                        reason = _Miss("stale_revision", "a newer conversation revision exists")
+                    if _revision_stale(entry.revision, current_rev):
+                        reason = _Miss("stale_revision", "conversation changed under the prepared window")
             if reason is None and entry is not None:
                 reason = _no_shrink(entry, messages, start)
         finally:

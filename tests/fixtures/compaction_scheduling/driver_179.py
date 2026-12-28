@@ -70,18 +70,20 @@ def _set_pad_factory(messages: list[dict]):
     return _build, _set
 
 
-def _setup_agent(scenario: dict, reserve: int | None):
-    config_text = (
+def _config_text(scenario: dict) -> str:
+    """The isolated ``HERMES_HOME`` config every case runs under.
+
+    Compression is enabled explicitly and ``prepare_ahead`` is on: the boundary sweep asserts the
+    background branch (`b_plus_1` expects one prepared pass), so the fixture must not depend on
+    whatever the ambient ``~/.hermes`` config (or pytest's isolated home) happens to say.
+    """
+    return (
         "compression:\n"
+        "  enabled: true\n"
         f"  threshold: {scenario['local_threshold_ratio']}\n"
         "  codex_responses_native: auto\n"
-        "  prepare_ahead: false\n"
+        "  prepare_ahead: true\n"
     )
-    agent, compressor = base._build_agent(scenario)
-    agent.max_tokens = reserve
-    compressor.max_tokens = reserve
-    compressor.last_prompt_tokens = 0
-    return agent, compressor, config_text
 
 
 def _calibrate(agent, messages: list[dict], target: int) -> int:
@@ -118,7 +120,7 @@ def _run_case(scenario: dict, estimate: int, reserve: int | None, label: str) ->
     from agent.turn_preflight_gate import run_preflight_gate
     from agent.turn_api_request import RequestCompactionNeeded, build_request_payload
 
-    agent, compressor, config_text = _setup_agent(scenario, reserve)
+    config_text = _config_text(scenario)
     # Oversized tool batch: the ordinary request carries the full result, the checkpoint request
     # may send a bounded representation of it (call/result pairing kept).
     tool_body = "TOOLHEAD " + ("t" * 600_000) + " TOOLTAIL"
@@ -156,14 +158,12 @@ def _run_case(scenario: dict, estimate: int, reserve: int | None, label: str) ->
             output=[SimpleNamespace(type="compaction", id="fixture-cmp", encrypted_content="fixture-enc")],
         )
 
-    compressor._generate_summary = recording_summary
-    real_compress_context = agent._compress_context
+    real_compress_context = None  # bound after the agent is built inside the isolated home
 
     def recording_compress_context(*args, **kwargs):
         events["sync_compressions"] += 1
         return real_compress_context(*args, **kwargs)
 
-    agent._compress_context = recording_compress_context
     fake_client = SimpleNamespace(
         responses=SimpleNamespace(create=recording_checkpoint),
         close=lambda *a, **k: None,
@@ -171,9 +171,8 @@ def _run_case(scenario: dict, estimate: int, reserve: int | None, label: str) ->
 
     def _go() -> dict[str, object]:
         out: dict[str, object] = {}
-        with base._hermes_home(config_text):
-            # Calibrate AFTER the temp HERMES_HOME is in place (config affects thresholds).
-            with patch.object(agent, "client", fake_client):
+        # Calibrate AFTER the temp HERMES_HOME is in place (config affects thresholds).
+        with patch.object(agent, "client", fake_client):
                 aligned = _calibrate(agent, messages, estimate)
                 out["wire_error"] = aligned - estimate
                 api_messages = [{"role": "system", "content": base.SYSTEM_MESSAGE}] + messages
@@ -259,7 +258,31 @@ def _run_case(scenario: dict, estimate: int, reserve: int | None, label: str) ->
                 out["background_summaries"] = events["background_summaries"]
         return out
 
-    result = _go()
+    with base._hermes_home(config_text):
+        # Build the agent INSIDE the isolated home: prepared-compaction state, the compressor
+        # config and thresholds all come from this config, never from the ambient HERMES_HOME
+        # (under pytest that home has compression disabled and the background branch would
+        # silently disappear — review finding B1).
+        agent, compressor = base._build_agent(scenario)
+        agent.max_tokens = reserve
+        compressor.max_tokens = reserve
+        compressor.last_prompt_tokens = 0
+        compressor._generate_summary = recording_summary
+        real_compress_context = agent._compress_context
+        agent._compress_context = recording_compress_context
+        result = _go()
+        # The prepared summary runs on a background thread: wait for it deterministically instead
+        # of reading the counter while the pass may not have run yet.
+        state = getattr(compressor, "prepared_compaction", None)
+        if state is not None:
+            from tests.waiting import wait_until
+
+            wait_until(
+                lambda: state._pending is None and not state.has_running_pass(),
+                what="background prepared-compaction pass to finish",
+            )
+            out_background = events["background_summaries"]
+            result["background_summaries"] = out_background
     result["reserve"] = reserve
     result["label"] = label
     return result
@@ -302,7 +325,9 @@ def _status_checks() -> dict[str, object]:
 
 
 def _precedence_checks() -> dict[str, object]:
-    from agent.compression_lock_attestation import DeferredSession, deferred_session
+    from agent.compression_lock_attestation import (
+        DeferredSession, attest_in_place_fenced, deferred_session, lease_bound, withdraw,
+    )
     from agent.turn_api_request import RequestCompactionNeeded, RequestDeferred, build_request_payload
     from tests.agent.test_413_compression import _new_test_agent
 
@@ -313,7 +338,12 @@ def _precedence_checks() -> dict[str, object]:
     agent.context_compressor.threshold_tokens = 50_000
     agent.max_tokens = 40_000
     big = [{"role": "user", "content": "x" * 240_000}]
-    marker = DeferredSession("test-deferred", "holder-1", lambda: True)
+    # The rescue order applies to an IN-PROCESS attested holder (the policy can still run a
+    # forced pass); an unattested holder is a peer process's lock and goes straight to defer
+    # (issue #179 review m5, covered by tests/agent/test_issue_179_compaction_recovery.py).
+    holder = "holder-inproc-1"
+    attest_in_place_fenced(holder, lease_bound(60))
+    marker = DeferredSession("test-deferred", holder, lambda: True)
     token = deferred_session.set(marker)
     try:
         try:
@@ -329,6 +359,7 @@ def _precedence_checks() -> dict[str, object]:
             outcome = "deferred"
     finally:
         deferred_session.reset(token)
+        withdraw(holder)
     return {"deferral_guard_rescue_outcome": outcome}
 
 

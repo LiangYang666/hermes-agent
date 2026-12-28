@@ -36,6 +36,23 @@ logger = logging.getLogger(__name__)
 PHASES = ("started", "waiting", "fallback", "completed", "resumed", "failed", "cancelled")
 METHODS = ("native_inline", "native_checkpoint", "local_summary", "prepared_summary")
 RETAINED = ("new_input", "turn", "tool_results")
+# The phase ladder is monotonic: `started` is never re-emitted once `waiting` was reached, and a
+# terminal edge (failed/cancelled/completed) ends the ladder. `resumed` follows `completed`.
+_PHASE_RANK = {
+    "started": 0, "waiting": 1, "fallback": 2, "completed": 3, "failed": 3, "cancelled": 3, "resumed": 4,
+}
+_METHOD_LABELS = {
+    "native_inline": "server-side native compaction",
+    "native_checkpoint": "native checkpoint",
+    "local_summary": "local text summary",
+    "prepared_summary": "prepared background summary",
+}
+_WAITING_WHAT = {
+    "local_summary": "the running compaction",
+    "prepared_summary": "the running compaction",
+    "native_checkpoint": "the native checkpoint",
+    "native_inline": "the native checkpoint",
+}
 
 STATUS_KIND = "compaction"
 
@@ -51,17 +68,16 @@ FALLBACK_STALE = "stale"
 FALLBACK_ERROR = "error"
 
 
+def _waiting_what(method: str) -> str:
+    return _WAITING_WHAT.get(method, "the native checkpoint")
+
+
 def _message_for(phase: str, method: str, fallback_reason: Optional[str], retained: Optional[str]) -> str:
-    label = {
-        "native_inline": "server-side native compaction",
-        "native_checkpoint": "native checkpoint",
-        "local_summary": "local text summary",
-        "prepared_summary": "prepared background summary",
-    }.get(method, "compaction")
+    label = _METHOD_LABELS.get(method, "compaction")
     if phase == "started":
         return f"Context compaction started ({label})."
     if phase == "waiting":
-        what = "the running compaction" if method in ("local_summary", "prepared_summary") else "the native checkpoint"
+        what = _waiting_what(method)
         return f"Waiting for {what} to finish before continuing this turn..."
     if phase == "fallback":
         return f"Switching compaction to {label} ({fallback_reason or 'unavailable'})."
@@ -79,6 +95,46 @@ def _message_for(phase: str, method: str, fallback_reason: Optional[str], retain
     return f"Context compaction ({phase})."
 
 
+def routine_status_samples() -> tuple[str, ...]:
+    """Every routine phase wording ``_message_for`` can produce, formatted from the same labels.
+
+    Chat noise-filter tests iterate this, so a reworded phase cannot drift past the gateway's
+    ``_TELEGRAM_NOISY_STATUS_RE`` (gateway/run.py) unnoticed.
+    """
+    samples: list[str] = []
+    for method in METHODS:
+        for phase in ("started", "waiting", "completed"):
+            samples.append(_message_for(phase, method, None, None))
+        samples.append(_message_for("fallback", method, FALLBACK_TIMEOUT, None))
+        for retained in ("new_input", "turn"):
+            samples.append(_message_for("failed", method, None, retained))
+            samples.append(_message_for("cancelled", method, None, retained))
+    samples.append(_message_for("resumed", "local_summary", None, None))
+    return tuple(dict.fromkeys(samples))
+
+
+def routine_status_regex_pattern() -> str:
+    """Regex source matching every ``routine_status_samples()`` wording.
+
+    The fallback reason is free-form (a stable code a host may localize), so it is wildcarded.
+    The gateway registers this as routine compression progress; derive it, never hand-copy it.
+    """
+    import re
+
+    parts: list[str] = []
+    for method in METHODS:
+        label = _METHOD_LABELS.get(method, "compaction")
+        parts.append(re.escape(f"Context compaction started ({label})."))
+        parts.append(re.escape(f"Context compaction complete ({label})."))
+        parts.append(re.escape(f"Waiting for {_waiting_what(method)} to finish before continuing this turn..."))
+        parts.append(re.escape(f"Switching compaction to {label} (") + r".+?" + re.escape(")."))
+    parts.append(re.escape("Resuming the turn with the compacted context..."))
+    for keep in ("your new message was saved", "the conversation is unchanged"):
+        parts.append(re.escape(f"Context compaction failed — {keep}; retry to continue."))
+        parts.append(re.escape(f"Context compaction stopped — {keep}; send /compress or retry to continue."))
+    return "|".join(parts)
+
+
 class CompactionStatus:
     """One compaction run's structured status tracker."""
 
@@ -94,10 +150,14 @@ class CompactionStatus:
         self.adopted = False
         self.terminal = False
         self.resumed_emitted = False
+        self.committed_turn_id: Optional[str] = None  # turn that accepted the completed compaction
+        self.frozen_elapsed_ms: Optional[int] = None  # duration at the terminal edge (resumed reuses it)
 
     # -- payload -------------------------------------------------------------------------------------
 
     def _elapsed(self) -> int:
+        if self.frozen_elapsed_ms is not None:
+            return self.frozen_elapsed_ms
         elapsed = int(round((time.monotonic() - self.started_at) * 1000))
         self.elapsed_ms = max(self.elapsed_ms, max(0, elapsed))
         return self.elapsed_ms
@@ -133,12 +193,22 @@ class CompactionStatus:
         """Build the payload and record the phase without emitting (for callers that emit one frame)."""
         if phase not in PHASES:
             raise ValueError(f"unknown compaction phase: {phase}")
-        data = self.payload(phase, **kw)
         if self.terminal and phase != "resumed":
-            return data
+            return self.payload(phase, **kw)
+        if (
+            phase != "resumed" and self.phase is not None
+            and _PHASE_RANK[phase] < _PHASE_RANK[self.phase]
+        ):
+            # Monotonic ladder: a lifecycle that already moved on cannot step this run backwards
+            # (e.g. a second `started` after `waiting`); the current phase stays authoritative.
+            return self.payload(self.phase)
+        data = self.payload(phase, **kw)
         self.phase = phase
         if phase in ("failed", "cancelled", "completed"):
             self.terminal = True
+            self.frozen_elapsed_ms = data["elapsedMs"]  # elapsed time stops at the terminal edge
+            if phase == "completed":
+                self.committed_turn_id = getattr(self.agent, "_current_turn_id", None)
         if phase == "resumed":
             self.resumed_emitted = True
         return data
@@ -150,6 +220,8 @@ class CompactionStatus:
             # One terminal edge per run; later edges (abort after commit, duplicate callbacks) are noise.
             return self.payload(phase, **kw)
         data = self.mark(phase, **kw)
+        if data.get("phase") != phase:
+            return data  # the ladder refused this edge (backwards or terminal): never emit it
         text = message or _message_for(phase, data["method"], data["fallbackReason"], data["retained"])
         agent = self.agent
         emit_kind = getattr(agent, "_emit_status_kind", None)
@@ -225,11 +297,28 @@ def ensure(agent: Any, *, method: str = "local_summary", message: Optional[str] 
 
 
 def emit_resumed_if_needed(agent: Any) -> None:
-    """Emit ``resumed`` once when a turn really builds the next request after an adopted compaction."""
+    """Emit ``resumed`` once when the same accepted turn rebuilds its request after an adopted compaction.
+
+    A later turn's first request is a new user prompt, not a resume: the compaction's
+    ``committed_turn_id`` must match the turn that is building the request.
+    """
     run = current(agent)
     if run is None or run.phase != "completed" or run.resumed_emitted:
+        return
+    if run.committed_turn_id != getattr(agent, "_current_turn_id", None):
         return
     try:
         run.resumed()
     except Exception:
         logger.debug("compaction resumed status failed", exc_info=True)
+
+
+def clear_for_turn(agent: Any) -> None:
+    """Drop a terminal run left by an earlier turn so its id / elapsed time cannot leak into this one."""
+    run = current(agent)
+    if run is None or not run.terminal:
+        return
+    try:
+        agent._compaction_status_run = None
+    except Exception:
+        pass

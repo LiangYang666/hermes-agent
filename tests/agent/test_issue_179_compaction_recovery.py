@@ -164,7 +164,12 @@ def test_presend_policy_runs_before_deferral_guard():
     agent.context_compressor.threshold_tokens = 50_000
     agent.max_tokens = 40_000
     big = [{"role": "user", "content": "x" * 240_000}]  # ~60k tokens + 40k reserve > 100k window
-    marker = DeferredSession("test-deferred", "holder-1", lambda: True)
+    # An in-process attested holder still gets the policy's rescue chance first.
+    from agent.compression_lock_attestation import attest_in_place_fenced, lease_bound, withdraw
+
+    holder = "holder-inproc-1"
+    attest_in_place_fenced(holder, lease_bound(60))
+    marker = DeferredSession("test-deferred", holder, lambda: True)
     token = deferred_session.set(marker)
     try:
         with pytest.raises(RequestCompactionNeeded) as exc:
@@ -175,8 +180,38 @@ def test_presend_policy_runs_before_deferral_guard():
             )
     finally:
         deferred_session.reset(token)
+        withdraw(holder)
     assert exc.value.decision.action == "sync"
     assert exc.value.decision.reason == "over_budget"
+
+
+def test_peer_process_deferred_marker_skips_policy_escalation():
+    """A deferred marker whose holder is NOT an in-process attested attempt is a peer process's
+    compression lock: the policy cannot rescue it, so the final check goes straight to the fit
+    check + soft defer (no wasted forced-preflight cycle)."""
+    from agent.turn_api_request import RequestDeferred, build_request_payload
+    from tests.agent.test_413_compression import _new_test_agent
+
+    agent = _new_test_agent()
+    agent._empty_content_retries = 0
+    agent.session_id = "test-deferred-peer"
+    agent.context_compressor.context_length = 100_000
+    agent.context_compressor.threshold_tokens = 50_000
+    agent.max_tokens = 40_000
+    big = [{"role": "user", "content": "x" * 240_000}]
+    marker = DeferredSession("test-deferred-peer", "peer-holder", lambda: True)  # unattested holder
+    token = deferred_session.set(marker)
+    try:
+        with pytest.raises(RequestDeferred):
+            build_request_payload(
+                agent, api_messages=big, _moa_prepared_request=None, tools_for_api=[],
+                system_message="sys", api_call_count=1, api_request_id="r1",
+                effective_task_id="t1", turn_id="turn-1", deferred_pressure=0,
+            )
+    finally:
+        deferred_session.reset(token)
+    assert getattr(agent, "_compaction_escalated_key", None) is None, "no forced-preflight escalation was armed"
+    assert not getattr(agent, "_force_preflight_compaction", False)
 
 
 def test_deferral_guard_still_defers_when_policy_cannot_rescue():
@@ -267,7 +302,7 @@ def test_explicit_checkpoint_one_request_no_blocking_summary_one_continuation():
     local_calls = []
     wrapped = wrap_compress_with_native_manual(
         agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
-        system_message="System prompt", force=False, focus_topic=None,
+        system_message="System prompt", force=False, focus_topic=None, trigger="pre_api",
     )
     result = wrapped(list(_MESSAGES), current_tokens=260_000)
     assert len(captured) == 1, "exactly one checkpoint request"
@@ -303,7 +338,7 @@ def test_checkpoint_route_switch_discards_result():
     local_calls = []
     wrapped = wrap_compress_with_native_manual(
         agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
-        system_message="System prompt", force=False, focus_topic=None,
+        system_message="System prompt", force=False, focus_topic=None, trigger="post_tool",
     )
     out = wrapped(list(_MESSAGES))
     assert local_calls, "fallback local summary runs after the checkpoint is discarded"
@@ -343,7 +378,7 @@ def test_checkpoint_request_too_large_falls_back_without_dispatch():
     local_calls = []
     wrapped = wrap_compress_with_native_manual(
         agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
-        system_message="System prompt", force=False, focus_topic=None,
+        system_message="System prompt", force=False, focus_topic=None, trigger="pre_api",
     )
     out = wrapped(list(_MESSAGES))
     assert captured == [], "an oversized checkpoint request is never dispatched"
@@ -404,7 +439,7 @@ def test_checkpoint_failures_fall_back_and_emit_fallback_phase(create, reason):
     local_calls = []
     wrapped = wrap_compress_with_native_manual(
         agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
-        system_message="System prompt", force=False, focus_topic=None,
+        system_message="System prompt", force=False, focus_topic=None, trigger="overflow",
     )
     out = wrapped(list(_MESSAGES))
     assert out is not None and local_calls
@@ -969,6 +1004,305 @@ def test_compaction_status_contract_has_no_percentage():
     for phase in ("started", "waiting", "fallback", "completed", "resumed", "failed", "cancelled"):
         msg = cs._message_for(phase, "native_inline", "timeout", "new_input")
         assert "%" not in msg, (phase, msg)
+
+
+# --------------------------------------------------------------------------- review fixes (B1/M1-M4/m1-m5/nits)
+
+
+def test_prepared_summary_survives_an_appended_tool_result_with_a_durable_store(tmp_path):
+    """M1: a durable prepared summary planned at revision N is still adopted after the transcript
+    merely GREW (a tool result persisted between plan and take). The appended rows are the
+    harmless tail the splice preserves verbatim."""
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tests.gateway.fixtures.storage_handles import storage_handle
+    from tests.waiting import wait_until
+
+    cc, _agent_fn, _messages = _prepared_compactor()
+    msgs = _messages(30)
+    db = storage_handle(tmp_path)
+    seed_session(db, "S1", "cli")
+    for message in msgs:
+        seed_messages(db, "S1", {"role": message["role"], "content": message["content"]})
+    cc._persistence = db
+    cc._session_db = db
+    cc._session_id = "S1"
+    before = db.messages.conversation_revision("S1", include_lineage=True).as_tuple()
+
+    from agent import prepared_compaction as pc
+
+    thread = pc.maybe_prepare(_agent_fn(cc), msgs, origin="tool-batch")
+    assert thread is not None
+    thread.join(5.0)
+    wait_until(lambda: cc.prepared_compaction.has_ready_candidate(), what="prepared summary")
+    entry = cc.prepared_compaction._entry
+    assert entry is not None and entry.revision == before
+
+    # A later tool result lands in the durable transcript: revision count/max grow.
+    seed_messages(
+        db, "S1",
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_after", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_after", "content": "appended tool result"},
+    )
+    grown = db.messages.conversation_revision("S1", include_lineage=True).as_tuple()
+    assert grown[1] > before[1] and grown[2] > before[2], "the append moved the whole-session revision"
+    assert not pc._revision_stale(entry.revision, grown), "a pure append is not stale"
+
+    taken = cc.prepared_compaction.take(msgs, "S1", entry.compress_start, eligible=True, compressor=cc)
+    assert taken is not None, "the compatible summary must still be adopted after an append"
+    assert "Summary" in taken.summary
+
+
+def test_revision_stale_scopes_to_covered_rows():
+    """M1: only removals, lineage changes or in-place rewrites of the covered rows are stale."""
+    from agent.prepared_compaction import _revision_stale
+
+    ids = ("S1",)
+    assert _revision_stale((ids, 5, 10, 7), (ids, 5, 10, 7)) is False
+    assert _revision_stale((ids, 5, 10, 7), (ids, 7, 12, 7)) is False, "append tail is harmless"
+    assert _revision_stale((ids, 5, 10, 7), (ids, 5, 8, 7)) is True, "rows removed / rewound"
+    assert _revision_stale((ids, 5, 10, 7), (ids, 5, 10, 8)) is True, "in-place rewrite of covered rows"
+    assert _revision_stale((ids, 5, 10, 7), (("S2",), 5, 10, 7)) is True, "lineage changed"
+    assert _revision_stale(("rev", 1), ("rev", 2)) is True, "opaque revision shape is strict"
+
+
+@pytest.mark.parametrize("trigger", ["idle", "gateway_hygiene", "slash", "engine_preflight", None])
+def test_non_pressure_triggers_keep_the_local_summarizer(trigger):
+    """M2: a hygiene/idle/maintenance pass must shrink the stored transcript, which a native
+    checkpoint cannot do, so no automatic checkpoint request is attempted for those triggers."""
+    captured: list[dict[str, Any]] = []
+    agent = _checkpoint_agent(responses_create=lambda **kw: captured.append(kw))
+    local_calls: list[Any] = []
+    wrapped = wrap_compress_with_native_manual(
+        agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
+        system_message="System prompt", force=False, focus_topic=None, trigger=trigger,
+    )
+    out = wrapped(list(_MESSAGES))
+    assert captured == [], f"no checkpoint request for trigger {trigger!r}"
+    assert len(local_calls) == 1 and out is not None
+
+
+@pytest.mark.parametrize("trigger", ["pre_api", "post_tool", "pre_dispatch", "final_presend", "overflow", "turn_start_threshold"])
+def test_pressure_triggers_allow_the_explicit_checkpoint(trigger):
+    captured: list[dict[str, Any]] = []
+    agent = _checkpoint_agent(responses_create=lambda **kw: captured.append(kw))
+    wrapped = wrap_compress_with_native_manual(
+        agent, lambda msgs, **kw: msgs,
+        system_message="System prompt", force=False, focus_topic=None, trigger=trigger,
+    )
+    assert wrapped(list(_MESSAGES)) is not None
+    assert len(captured) == 1, f"one explicit checkpoint for pressure trigger {trigger!r}"
+
+
+def test_manual_compress_labels_native_checkpoint_and_terminal_carries_the_effective_method():
+    """m2: a manual /compress that actually runs a native checkpoint is labelled native_checkpoint
+    from the start and the terminal frame carries the method that took effect."""
+    from agent.conversation_compression import _announce_compression_start, _emit_compaction_terminal
+
+    captured: list[dict[str, Any]] = []
+
+    def create(**kw):
+        captured.append(kw)
+        return SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(type="compaction", id="cmp_manual", encrypted_content="enc_manual")],
+        )
+
+    agent = _checkpoint_agent(responses_create=create)
+    events: list[dict[str, Any]] = []
+    agent._emit_status_kind = lambda kind, message, *, origin, extra=None: events.append(
+        {"kind": kind, "message": message, "extra": extra}
+    )
+    agent._current_turn_id = "turn-manual"
+    _announce_compression_start(
+        agent, message_count=3, approx_tokens=260_000, focus_topic=None, force=True,
+        deferred=False, trigger="manual",
+    )
+    run = cs.current(agent)
+    assert run is not None and run.method == "native_checkpoint"
+    wrapped = wrap_compress_with_native_manual(
+        agent, lambda msgs, **kw: msgs, system_message="System prompt", force=True,
+        focus_topic=None, trigger="manual",
+    )
+    assert wrapped(list(_MESSAGES)) is not None and len(captured) == 1
+    _emit_compaction_terminal(agent, committed=True)
+    completed = [
+        e["extra"]["compaction"] for e in events
+        if e.get("extra") and e["extra"]["compaction"]["phase"] == "completed"
+    ]
+    assert completed and completed[-1]["method"] == "native_checkpoint"
+
+
+def test_auto_on_non_pressure_trigger_is_labelled_local_summary():
+    from agent.conversation_compression import _announce_compression_start
+
+    agent = _checkpoint_agent()
+    _announce_compression_start(
+        agent, message_count=3, approx_tokens=260_000, focus_topic=None, force=False,
+        deferred=False, trigger="gateway_hygiene",
+    )
+    assert cs.current(agent).method == "local_summary"
+
+
+def test_emit_compaction_terminal_never_emits_a_second_terminal_edge():
+    """m3: a run that already reached a terminal phase must not post a second terminal frame."""
+    from agent.conversation_compression import _emit_compaction_terminal
+
+    agent = _status_agent()
+    run = cs.begin(agent, method="local_summary", emit=False)
+    run.started()
+    _emit_compaction_terminal(agent, committed=True)
+    after_first = len(agent.events)
+    _emit_compaction_terminal(agent, committed=True)
+    _emit_compaction_terminal(agent, committed=False)
+    assert len(agent.events) == after_first
+    assert run.phase == "completed"
+
+
+def test_ready_summary_registry_is_bounded_and_scope_tokens_stay_stable():
+    """m4: the process-wide ready table is TTL/cap bounded, and a compressor that cannot hold the
+    scope attribute gets one stable fallback token instead of a fresh uuid per call."""
+    from dataclasses import replace
+    import time
+
+    from agent import prepared_compaction as pc
+    from agent.prepared_compaction import PreparedSummary
+
+    identities = pc.prefix_identities([{"role": "user", "content": f"m{i}"} for i in range(3)], 3)
+
+    def entry(sid: str) -> PreparedSummary:
+        return PreparedSummary(sid, 0, 3, identities, "Summary text", "body")
+
+    class _Slotted:
+        __slots__ = ()
+
+    slotted = _Slotted()
+    token_1 = pc._registry_scope(slotted)
+    token_2 = pc._registry_scope(slotted)
+    assert token_1 == token_2, "the fallback token is stable for the same slotted engine"
+    assert pc._registry_scope(_Slotted()) != token_1, "distinct engines keep distinct scopes"
+
+    pc._READY_SUMMARIES.clear()
+    try:
+        for i in range(pc._READY_SUMMARIES_MAX_KEYS + 8):
+            pc._publish_ready(entry(f"S{i}"), "scope-bounded")
+        assert len(pc._READY_SUMMARIES) <= pc._READY_SUMMARIES_MAX_KEYS
+
+        pc._READY_SUMMARIES.clear()
+        pc._publish_ready(entry("SOLD"), "scope-ttl")
+        key = ("SOLD", "scope-ttl")
+        pc._READY_SUMMARIES[key][0] = replace(
+            pc._READY_SUMMARIES[key][0],
+            published_at=time.monotonic() - pc._READY_SUMMARY_TTL_SECONDS - 5,
+        )
+        pc._publish_ready(entry("SNEW"), "scope-ttl")
+        assert key not in pc._READY_SUMMARIES, "an expired entry is dropped on the next publish"
+    finally:
+        pc._READY_SUMMARIES.clear()
+
+
+def test_resumed_only_for_the_same_turn_and_elapsed_freezes_at_completion():
+    """m1: `resumed` belongs to the turn that accepted the compaction, and its elapsed time is the
+    completion duration (not a clock that keeps ticking into the next turn)."""
+    agent = _status_agent()
+    agent._current_turn_id = "turn-1"
+    run = cs.begin(agent, method="local_summary", emit=False)
+    run.started()
+    completed = run.completed()
+    assert run.committed_turn_id == "turn-1"
+
+    # A later turn's first request is a new prompt, not a resume of this compaction.
+    agent._current_turn_id = "turn-2"
+    before = len(agent.events)
+    cs.emit_resumed_if_needed(agent)
+    assert len(agent.events) == before
+
+    # Same turn: exactly one resumed edge, holding the completion duration.
+    agent._current_turn_id = "turn-1"
+    run.started_at -= 5.0
+    cs.emit_resumed_if_needed(agent)
+    cs.emit_resumed_if_needed(agent)
+    resumed = [e for e in agent.events if e["compaction"]["phase"] == "resumed"]
+    assert len(resumed) == 1
+    assert resumed[0]["compaction"]["elapsedMs"] == completed["elapsedMs"]
+
+    # Turn-start reset drops a terminal tracker but leaves an in-flight one alone.
+    agent._current_turn_id = "turn-2"
+    cs.clear_for_turn(agent)
+    assert cs.current(agent) is None
+    running = cs.begin(agent, emit=False)
+    running.started()
+    cs.clear_for_turn(agent)
+    assert cs.current(agent) is running
+
+
+def test_provider_error_mentioning_timeout_is_not_labelled_timeout():
+    """nit: timeout detection is typed / guard-event based, never a substring of the error."""
+
+    def fake_create(**kwargs):
+        raise RuntimeError("400 unsupported parameter: timeout hint")
+
+    agent = _checkpoint_agent(responses_create=fake_create)
+    outcome: dict[str, Any] = {}
+    result = try_native_manual_compaction(
+        agent, list(_MESSAGES), system_message="System prompt", force=True, focus_topic=None,
+        outcome=outcome,
+    )
+    assert result is None and outcome["reason"] == "rejected"
+
+
+def test_compaction_phase_ladder_never_regresses():
+    """nit: a second lifecycle cannot move the phase ladder backwards (started after waiting)."""
+    agent = _status_agent()
+    run = cs.begin(agent, method="local_summary", emit=False)
+    run.started()
+    run.waiting()
+    before = len(agent.events)
+    payload = run.started()
+    assert payload["phase"] == "waiting"
+    assert run.phase == "waiting"
+    assert len(agent.events) == before
+
+
+def test_unattributable_checkpoint_estimate_refuses_the_send(monkeypatch):
+    """M4: an estimate that cannot be attributed is None, never 0 — the fit check refuses to send."""
+    from agent.native_manual_compaction import _checkpoint_fit, _request_estimate
+
+    agent = _checkpoint_agent()
+    unknown_body = {"input": "x" * 100, "mystery_history": [{"content": "y"}]}
+    assert _request_estimate(unknown_body) is None
+    fits, info = _checkpoint_fit(agent, unknown_body)
+    assert fits is False and info["reason"] == "unknown_estimate"
+
+
+def test_checkpoint_fit_refuses_when_the_estimator_raises(monkeypatch):
+    from agent.native_manual_compaction import _checkpoint_fit, _request_estimate
+
+    agent = _checkpoint_agent()
+    monkeypatch.setattr(
+        "agent.chat_completion_helpers.estimate_request_context_tokens",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("estimator unavailable")),
+    )
+    assert _request_estimate({"input": "x"}) is None
+    fits, info = _checkpoint_fit(agent, {"input": "x"})
+    assert fits is False and info["reason"] == "unknown_estimate"
+
+
+def test_unknown_estimate_never_dispatches_a_checkpoint_request(monkeypatch):
+    from agent import native_manual_compaction as nmc
+
+    captured: list[dict[str, Any]] = []
+    agent = _checkpoint_agent(responses_create=lambda **kw: captured.append(kw))
+    monkeypatch.setattr(nmc, "_request_estimate", lambda _kwargs: None)
+    outcome: dict[str, Any] = {}
+    result = try_native_manual_compaction(
+        agent, list(_MESSAGES), system_message="System prompt", force=False, focus_topic=None,
+        automatic=True, outcome=outcome,
+    )
+    assert result is None and captured == []
+    assert outcome["reason"] == "unknown_estimate"
+
 
 def test_portable_fixture_179_fixed_expectations_hold():
     """The portable fixture (boundary sweeps + precedence + settlement + status) matches the

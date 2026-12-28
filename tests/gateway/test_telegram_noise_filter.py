@@ -149,9 +149,7 @@ def test_all_chat_gateways_suppress_noise(platform, message):
 
 
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)
-@pytest.mark.parametrize(
-    "message", ROUTINE_COMPRESSION_STATUS_SAMPLES, ids=lambda m: m[:32]
-)
+@pytest.mark.parametrize("message", ROUTINE_COMPRESSION_STATUS_SAMPLES, ids=lambda m: m[:32])
 def test_all_routine_compression_statuses_suppressed_from_source_constants(
     platform, message
 ):
@@ -164,6 +162,18 @@ def test_all_routine_compression_statuses_suppressed_from_source_constants(
     the literal into this file.
     """
     assert _prepare_gateway_status_message(platform, "lifecycle", message) is None
+
+
+@pytest.mark.parametrize("platform", CHAT_PLATFORMS)
+@pytest.mark.parametrize("phase", ["started", "waiting", "fallback", "completed", "resumed", "failed", "cancelled"])
+def test_issue_179_structured_compaction_status_is_suppressed_on_dm(platform, phase):
+    """M3 (review #179): every issue #179 structured compaction phase wording is routine progress
+    and stays silent on chat surfaces, including on the ``compaction`` status kind."""
+    from agent.compaction_status import METHODS, _message_for
+
+    for method in METHODS:
+        text = _message_for(phase, method, "timeout" if phase == "fallback" else None, "new_input")
+        assert _prepare_gateway_status_message(platform, "compaction", text) is None, text
 
 
 @pytest.mark.parametrize("platform", CHAT_PLATFORMS)

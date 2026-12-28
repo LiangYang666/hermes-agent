@@ -1702,6 +1702,11 @@ def _run_conversation_turn(
     # in-place boundary would make a later uncompressed result look compacted.
     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
     agent._last_compression_attempt_in_place = None
+    # A compaction that completed in an earlier turn is not this turn's resume: drop its tracker
+    # so its id / elapsed time / `resumed` edge cannot leak into the new prompt (issue #179 §4.5).
+    from agent.compaction_status import clear_for_turn
+
+    clear_for_turn(agent)
     begin_fast_mode_turn(agent, conversation_history)
 
     # Adopt ~/.hermes/.env credential/base-url edits made since the last turn — a

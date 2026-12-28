@@ -12,6 +12,7 @@ summarizer.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from typing import Any, Callable, Optional
@@ -93,6 +94,33 @@ def automatic_native_checkpoint_eligible(agent: Any) -> bool:
         return False
 
 
+# Automatic explicit checkpoints are for real context-pressure passes. A hygiene / idle /
+# maintenance pass must shrink the STORED transcript; a checkpoint (plaintext history kept, an
+# encrypted checkpoint attached) cannot do that, so those triggers stay on the local summarizer.
+NATIVE_CHECKPOINT_PRESSURE_TRIGGERS = frozenset({
+    "pre_api", "post_tool", "pre_dispatch", "final_presend", "final_presend_check",
+    "overflow", "turn_start_threshold",
+})
+
+
+def automatic_native_checkpoint_allowed(trigger: Optional[str]) -> bool:
+    """True when an automatic pass for *trigger* is a genuine pressure path (issue #179 §4.2)."""
+    return (trigger or "") in NATIVE_CHECKPOINT_PRESSURE_TRIGGERS
+
+
+def native_checkpoint_expected(
+    agent: Any, *, force: bool, focus_topic: Optional[str], trigger: Optional[str],
+) -> bool:
+    """True when the wrapped dispatch for this attempt will try an explicit native checkpoint:
+    a plain manual ``/compress`` (``force``) or an automatic pass on a pressure trigger, on an
+    eligible route and without a focus topic."""
+    if (focus_topic or "").strip():
+        return False
+    if not automatic_native_checkpoint_eligible(agent):
+        return False
+    return bool(force) or automatic_native_checkpoint_allowed(trigger)
+
+
 def _route_identity(agent: Any) -> tuple:
     try:
         from agent.route_verdicts import route_visit
@@ -106,21 +134,50 @@ def _route_identity(agent: Any) -> tuple:
     )
 
 
-def _request_estimate(resp_kwargs: dict[str, Any]) -> int:
-    """Wire estimate of a checkpoint request body (input + tools + instructions)."""
+# Wire keys whose payload is context the estimate counts.
+_ESTIMATE_INPUT_KEYS = ("input", "instructions", "tools", "system", "messages", "toolConfig")
+# Request metadata sent alongside the payload (model, stream flags, headers, reasoning config,
+# cache keys, timeouts, output caps): it carries no transcript, so an estimator may ignore it.
+_REQUEST_METADATA_KEYS = frozenset({
+    "model", "store", "tool_choice", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_retention",
+    "prompt_cache_options", "reasoning", "reasoning_effort", "text", "stream", "timeout", "extra_headers",
+    "extra_body", "metadata", "service_tier", "include", "input_include", "user", "previous_response_id",
+    "max_output_tokens", "temperature", "top_p", "truncation", "background", "prompt", "output_config",
+    "context_management", "client_metadata", "safety_identifier", "verbosity",
+})
+
+
+def _request_estimate(resp_kwargs: dict[str, Any]) -> Optional[int]:
+    """Wire estimate of a checkpoint request body (input + tools + instructions).
+
+    ``None`` when the estimate cannot be attributed: the estimator failed, or the body carries
+    non-empty wire parts this function does not know how to count (e.g. a provider-specific
+    history field). ``None`` is never treated as zero; ``_checkpoint_fit`` refuses the send.
+    """
     try:
         from agent.chat_completion_helpers import estimate_request_context_tokens
+        from agent.prompt_cache_lifecycle.miss import sent_body
 
-        keys = ("input", "instructions", "tools", "system", "messages", "toolConfig")
-        return max(0, int(estimate_request_context_tokens([resp_kwargs[k] for k in keys if k in resp_kwargs])))
+        if not isinstance(resp_kwargs, dict):
+            return None
+        body = sent_body(resp_kwargs)  # extra_body replaces same-named top-level keys on the wire
+        unknown = [
+            key for key, value in body.items()
+            if key not in _ESTIMATE_INPUT_KEYS and key not in _REQUEST_METADATA_KEYS
+            and value not in (None, "", [], {}, b"", ())
+        ]
+        if unknown:
+            return None
+        return max(0, int(estimate_request_context_tokens([body[k] for k in _ESTIMATE_INPUT_KEYS if k in body])))
     except Exception:
-        return 0
+        return None
 
 
 def _checkpoint_fit(agent: Any, resp_kwargs: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     """The checkpoint request must itself fit: estimate + reserve + safety margin <= window.
 
-    An unknown reserve is never treated as zero: the caller drops to a local fallback.
+    An unknown reserve or an unattributable estimate is never treated as zero: the caller
+    drops to a local fallback.
     """
     from agent.compaction_policy import resolve_output_reserve
 
@@ -138,6 +195,9 @@ def _checkpoint_fit(agent: Any, resp_kwargs: dict[str, Any]) -> tuple[bool, dict
         return False, info
     if not (isinstance(reserve, int) and not isinstance(reserve, bool) and reserve > 0):
         info["reason"] = "unknown_reserve"
+        return False, info
+    if not (isinstance(estimate, int) and not isinstance(estimate, bool) and estimate >= 0):
+        info["reason"] = "unknown_estimate"
         return False, info
     total = estimate + reserve + NATIVE_SAFE_SEND_HEADROOM_TOKENS
     info["total"] = total
@@ -422,7 +482,7 @@ def try_native_manual_compaction(
             )
             if automatic:
                 decision["commit_outcome"] = "not_committed"
-            _note("timeout" if bool(getattr(guard, "timed_out", None) is not None and guard.timed_out.is_set()) else "empty_checkpoint")
+            _note("timeout" if (guard is not None and guard.timed_out.is_set()) else "empty_checkpoint")
             return None
         compaction_items = _extract_compaction_items(
             final_response, issuer_kind=issuer_kind, issuer_model=issuer_model,
@@ -470,7 +530,11 @@ def try_native_manual_compaction(
     except Exception as exc:
         if guard is not None and guard.cancel_requested():
             raise AuxiliaryExplicitCancellation() from exc
-        timed_out = isinstance(exc, TimeoutError) or "timeout" in str(exc).lower() or "timed out" in str(exc).lower()
+        # A real timeout is typed or the stream guard's own timeout event; never a provider error
+        # message that happens to mention the word.
+        timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or bool(
+            guard is not None and guard.timed_out.is_set()
+        )
         if automatic:
             decision["commit_outcome"] = "not_committed"
             if "wait_ms" not in decision and "_request_started" in locals():
@@ -497,34 +561,45 @@ def wrap_compress_with_native_manual(
     force: bool,
     focus_topic: Optional[str],
     check_stale: Optional[Callable[[Any], None]] = None,
+    trigger: Optional[str] = None,
+    allow_native_checkpoint: Optional[bool] = None,
 ) -> Callable[..., Any]:
     """Wrap ``compress_fn`` so an explicit native ``compaction_trigger`` checkpoint runs first inside
     ``_run_summary_dispatch``: for a plain manual ``/compress`` (``force``) and — issue #179 — for
-    automatic pressure when ordinary inference is unsafe but a smaller checkpoint request is safe.
+    automatic passes on a genuine context-pressure *trigger* (``pre_api`` / ``post_tool`` /
+    ``pre_dispatch`` / final pre-send / ``overflow``) when ordinary inference is unsafe but a
+    smaller checkpoint request is safe. Automatic passes for other triggers (``gateway_hygiene``,
+    ``idle``, engine maintenance) stay on the local summarizer: a checkpoint cannot shrink the
+    stored transcript those passes exist to reduce.
 
-    An explicit focused summary (``/compress <topic>``) always stays on the local summarizer.
+    ``allow_native_checkpoint`` overrides the trigger gate for explicit callers. An explicit
+    focused summary (``/compress <topic>``) always stays on the local summarizer.
     """
     if (focus_topic or "").strip():
         return compress_fn
+    automatic = (not force) and (
+        allow_native_checkpoint if allow_native_checkpoint is not None
+        else automatic_native_checkpoint_allowed(trigger)
+    )
 
     def _dispatch(msgs: list[dict[str, Any]], **kw: Any) -> Any:
         outcome: dict[str, Any] = {}
         compacted = try_native_manual_compaction(
             agent, msgs, system_message=system_message, force=force, focus_topic=focus_topic,
-            check_stale=check_stale, automatic=not force, outcome=outcome,
+            check_stale=check_stale, automatic=automatic, outcome=outcome,
         )
         if compacted is not None:
             return compacted
-        if not force:
+        if automatic or getattr(agent, "_last_compression_method", None) == "native_checkpoint":
             from agent.compaction_status import current
 
             run = current(agent)
-            if run is not None and run.phase == "started" and run.method == "native_checkpoint":
+            if run is not None and not run.terminal and run.method == "native_checkpoint":
                 run.fallback(outcome.get("reason") or "unsupported", method="local_summary")
-            try:
-                agent._last_compression_method = "local_summary"
-            except Exception:
-                pass
+        try:
+            agent._last_compression_method = "local_summary"
+        except Exception:
+            pass
         return compress_fn(msgs, **kw)
 
     return _dispatch
