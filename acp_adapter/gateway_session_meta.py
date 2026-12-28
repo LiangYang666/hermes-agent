@@ -34,6 +34,7 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
     "queue": ("Queue a prompt to run after the current turn finishes", "prompt to run next"),
     "usage": ("Show token usage and rate limits", None),
     "status": ("Show session, model, token, and context info", None),
+    "refresh": ("Rebuild the system prompt on the next turn from current memory, skills and context files (history is kept)", None),
     "version": ("Show Hermes version", None),
     "title": ("Show or set the session title", "new title"),
     "undo": ("Remove the last N user turns and their replies", "number of turns"),
