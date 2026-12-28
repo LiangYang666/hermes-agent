@@ -144,6 +144,18 @@ def _emit_compaction_done(agent: Any) -> None:
         status_callback("compacted", COMPACTION_DONE_STATUS)
 
 
+COMPACTION_STOPPED_STATUS = "Context compaction stopped — the conversation was not changed."
+
+
+def _emit_compaction_stopped(agent: Any, outcome: str = "aborted") -> None:
+    """Retire a started compaction phase that was aborted/cancelled (never success copy, #165)."""
+    status_callback = getattr(agent, "status_callback", None)
+    if not status_callback:
+        return
+    with _swallow('status_callback error in compaction stop', exc_info=True):
+        status_callback("compacted", COMPACTION_STOPPED_STATUS)
+
+
 # Every ROUTINE compression status line lives here: suppressed on chat platforms
 # by _TELEGRAM_NOISY_STATUS_RE (gateway/run.py); update that regex + telegram
 # noise test when rewording. Failure notices and /compress feedback: NOT here.
@@ -406,7 +418,7 @@ def _abort_lease(
     if prompt is None:
         prompt = _existing_system_prompt(agent, system_message)
     _emit_aborted_attempt_telemetry(agent, attempt.started_at, failure_class, attempt.seed)
-    lifecycle.complete(force_terminal=True)
+    lifecycle.complete(force_terminal=True, outcome="aborted")
     return None, prompt
 
 
@@ -1232,7 +1244,7 @@ def _run_summary_phase(
             agent, messages, attempt_id=attempt.seed["attempt_id"], trigger=attempt.seed["trigger_source"],
             approx_tokens=approx_tokens, focus_topic=focus_topic)
         compressed = _run_summary_dispatch(
-            agent, messages, wrap_compress_with_native_manual(agent, compress_fn, system_message=system_message, force=force, focus_topic=focus_topic, check_stale=_raise_if_stale_attempt),
+            agent, messages, wrap_compress_with_native_manual(agent, compress_fn, system_message=system_message, force=force, focus_topic=focus_topic, check_stale=_raise_if_stale_attempt, trigger=attempt.seed.get("trigger_source"), approx_tokens=approx_tokens),
             compress_kwargs, commit_fence=commit_fence, attempt_generation=attempt.generation, hard_cancel_event=hard_cancel_event, snapshot=messages_before_compression, attempt=attempt)
     except AuxiliaryExplicitCancellation:
         try:
@@ -1393,7 +1405,10 @@ def _announce_compression_start(
         )
     if status:
         agent._emit_status(status)
-    return CompactionLifecycle(agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent))
+    return CompactionLifecycle(
+        agent, bool(status), deferred=deferred, emit_done=lambda: _emit_compaction_done(agent),
+        emit_stopped=lambda outcome: _emit_compaction_stopped(agent, outcome),
+    )
 
 
 def compress_context(
@@ -1479,7 +1494,7 @@ def compress_context(
     try:
         lazy_compression_feasibility_check(agent)
     except Exception:
-        lifecycle.complete(force_terminal=True)
+        lifecycle.complete(force_terminal=True, outcome="aborted")
         raise
     lease, _abort_prompt = _acquire_compression_lease(
         agent, commit_fence=commit_fence, lifecycle=lifecycle, system_message=system_message,
