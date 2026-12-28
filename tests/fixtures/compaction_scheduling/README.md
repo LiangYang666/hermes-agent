@@ -81,3 +81,44 @@ real credentials are read or sent.
 `HERMES_LIVE_COMPACTION_TEST=1` plus a real provider credential. It is excluded by the repo's
 default `addopts` (`-m 'not integration and not live'`) and must be run explicitly; this
 fixture never runs it and never needs a credential.
+
+
+## Issue hermes-studio #179 — recovery + structured status fixture
+
+`driver_179.py` extends this directory for issue #179 (built on the same scenario numbers):
+window 272000, safety margin 4096, output reserves swept on both sides of the native-send
+boundary for payload wire estimates **266878** (boundary 1026) and **234693** (boundary 33211),
+plus an **unknown** reserve. Every case is checked against the *captured* request:
+
+- `build_request_payload` → sent payload (`sent`), or `RequestCompactionNeeded`;
+- for over-window cases the real `run_preflight_gate` → `run_preflight_compression` with a
+  recording `agent.client.responses.create` (subscription-shaped `compaction_trigger`, no
+  standalone `/responses/compact`), plus the checkpointed continuation messages;
+- the pre-send precedence case (deferred marker + unsafe request) and the gateway
+  settlement (`gateway.session_results.prepare_result`) of a soft deferral;
+- the structured status wire (`_meta.hermes.statusKind == "compaction"` and the exact
+  `_meta.hermes.compaction` object; legacy frames unchanged).
+
+| File | Purpose |
+|---|---|
+| `scenario_179.json` | Sweep definition: estimates, boundaries, reserve labels (`b_minus_1`, `b`, `b_plus_1`, `over`, `unknown`). |
+| `expectations_179.fixed.json` | After #179: native at/below the boundary, background just over it, over-window → **1** `compaction_trigger` request + **0** blocking local summaries + checkpointed continuation, unknown reserve → **0** checkpoint requests (`unknown_reserve` fallback), soft deferral settles non-failed with `["waiting", "cancelled"]` phases, structured status fields exact (134 checks). |
+| `expectations_179.baseline.json` | Pre-#179 behaviour: soft defer, `error` on the deferred result, settled `failed`, 0 checkpoint requests, no structured status. On this fixed branch all 10 baseline checks fail (exit 1), proving the changed behaviour. |
+| `driver_179.py` | Runs the sweep + precedence + settlement + status checks, one JSON line per check, non-zero exit on failure. |
+
+Run it from any directory, with or without a personal `~/.hermes/config.yaml`: every case builds
+its agent **inside** a temporary `HERMES_HOME` whose config enables compression with
+`prepare_ahead: true` (the boundary sweep asserts the background branch), and the background
+prepared pass is awaited deterministically before `background_summaries` is read. An ambient
+config with compression disabled or prepared passes off therefore cannot change the result.
+
+```bash
+cd /path/to/hermes-agent-111-compaction
+PYTHONPATH=$PWD /Users/liang/Project/hermes-agent/.venv/bin/python \
+  tests/fixtures/compaction_scheduling/driver_179.py --expect fixed
+# final line: {"event": "summary", "expect": "fixed", "failed": 0, "ok": true, "passed": 134}
+
+PYTHONPATH=$PWD /Users/liang/Project/hermes-agent/.venv/bin/python \
+  tests/fixtures/compaction_scheduling/driver_179.py --expect baseline
+# exit 1: 0 passed, 10 failed (the pre-fix expectations no longer hold)
+```

@@ -69,10 +69,19 @@ def prepare_result(row, response, outcome, result=None):
     value = result['result']
     if value.get('interrupted'):
         outcome = 'interrupted'
-    elif value.get('failed') or value.get('error'):
+    elif value.get('failed'):
+        outcome = 'failed'
+    elif value.get('error') and not value.get('compression_deferred'):
+        # Issue #179: a soft compression deferral (`failed=False, compression_deferred=True`)
+        # is "wait for the running compaction", never a failed turn — its message can ride
+        # ``final_response`` without flipping the settlement outcome (and ACP's generic
+        # ``admitted_turn_failed``) to failed.
         outcome = 'failed'
     if outcome in ('failed', 'interrupted'):
         value['failed' if outcome == 'failed' else 'interrupted'] = True
+        value['completed'] = False
+    elif value.get('compression_deferred'):
+        value['failed'] = False
         value['completed'] = False
     if value.get('silenced') is True and outcome == 'completed':
         # Preserve the structured receipt and model-facing rows, but never replay the

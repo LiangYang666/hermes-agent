@@ -208,9 +208,31 @@ def build_request_payload(
     if deferred_pressure is not None:
         if not one_shot_cap:  # middleware may lower the cap of this request only
             note_output_reserve(agent, max(planned_reserve, _output_reserve(agent, api_kwargs)))
+        # Issue #179: the shared policy's final pre-send check runs BEFORE the deferral guard when
+        # the policy can still rescue the request (one forced preflight compaction, or waiting for
+        # a compatible in-flight pass that will commit).
+        #
+        # A deferred marker for this session whose holder is NOT an in-process attested attempt is
+        # a peer process's compression lock: the policy cannot rescue it (the durable lock belongs
+        # to someone else, so a forced preflight pass would just be lock-skipped and refunded).
+        # Skip the escalation and go straight to the fit check + soft defer. In-process holders
+        # and the prepared-pass guard keep the rescue order.
+        from agent.compression_lock_attestation import deferred_session, is_in_place_fenced
+
+        marker = deferred_session.get()
+        peer_deferred = (
+            marker is not None
+            and marker.session_id == getattr(agent, "session_id", None)
+            and marker.active()
+            and not is_in_place_fenced(marker.holder)
+        )
+        if not peer_deferred:
+            _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
         if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
             raise RequestDeferred(agent.session_id)
-        _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+        from agent.compaction_status import emit_resumed_if_needed
+
+        emit_resumed_if_needed(agent)
     from agent.prompt_cache_clock import record_attempt_sent
     record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(

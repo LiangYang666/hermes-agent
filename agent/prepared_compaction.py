@@ -55,6 +55,7 @@ import logging
 import sqlite3
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
@@ -136,6 +137,8 @@ class PreparedSummary(_Window):
     telemetry: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_TELEMETRY of the pass
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
     restored: bool = field(default=False, compare=False)  # loaded from the session row a closed agent saved it on
+    revision: Optional[tuple] = field(default=None, compare=False)  # conversation revision when planned (stale guard)
+    published_at: float = field(default=0.0, compare=False)  # monotonic time it entered the ready registry
 
 
 class _PendingPass:
@@ -151,6 +154,8 @@ class _PendingPass:
         self.cancel_reason = "superseded"  # set by whoever cancels first; the pass records it
         self.on_progress: Optional[Callable[[], None]] = None
         self.on_reading: Optional[Callable[[float], None]] = None
+        self.revision: Optional[tuple] = None  # conversation revision when this pass was planned
+        self.scope: Any = None  # durable-storage scope shared by agents of one session
 
     def cancel(self, reason: str) -> None:
         if not self.cancelled.is_set():
@@ -166,6 +171,229 @@ class _PendingPass:
         hook = self.on_reading
         if hook is not None:
             hook(seconds)
+
+
+# Process-wide view of background passes, so two agents of one session (a turn handoff, a
+# detached hygiene pass) cannot run duplicate passes for identical or overlapping prefixes, and a
+# compatible pass/result from another state can still be reused. Keyed by session id.
+# Registry key is ``(session_id, scope)``: the scope proves both states read/write the same
+# durable session storage (two agents of one session), or falls back to the compressor instance
+# for in-memory histories so unrelated test/agent instances never share a candidate.
+_RUNNING_PASSES: dict[tuple, list["_PendingPass"]] = {}
+_READY_SUMMARIES: dict[tuple, list["PreparedSummary"]] = {}
+_REGISTRY_LOCK = threading.Lock()
+# Bounds on the process-wide ready table: a long-lived gateway must not keep one summary text per
+# session that ever published one. Entries older than the TTL are dropped, and the oldest keys
+# are evicted past the cap (every publish/take prunes under the registry lock).
+_READY_SUMMARY_TTL_SECONDS = 600.0
+_READY_SUMMARIES_MAX_KEYS = 64
+# Fallback scope tokens for compressors that cannot hold the attribute (a slotted custom engine):
+# cached here (strong ref beside the token so an id cannot be recycled onto a different object).
+_SCOPE_FALLBACKS: dict[int, tuple[Any, str]] = {}
+
+
+def _registry_scope(compressor: Any, fallback: Optional[str] = None) -> str:
+    """A token shared by every compressor bound to the same durable session storage.
+
+    The token is stamped on the storage handle itself (or the compressor when it has no
+    handle), so two agents of one session share it while an unrelated in-memory instance gets
+    its own fresh token (no id-reuse collisions across agents/tests).
+    """
+    try:
+        from agent.agent_init_session import writer_interface
+
+        iface = writer_interface(getattr(compressor, "_persistence", None), getattr(compressor, "_session_db", None))
+    except Exception:
+        iface = None
+    target = iface if iface is not None else compressor
+    token = getattr(target, "_prepared_compaction_scope", None)
+    if isinstance(token, str) and token:
+        return token
+    token = fallback or uuid.uuid4().hex
+    try:
+        setattr(target, "_prepared_compaction_scope", token)
+    except Exception:
+        # The engine cannot hold the attribute (slotted/custom): keep the same fallback token
+        # for this exact object so registry lookups stay stable (a fresh uuid per call would
+        # disable cross-state reuse and leak a new key on every publish).
+        with _REGISTRY_LOCK:
+            cached = _SCOPE_FALLBACKS.get(id(target))
+            if cached is not None and cached[0] is target:
+                return cached[1]
+            _SCOPE_FALLBACKS[id(target)] = (target, token)
+            while len(_SCOPE_FALLBACKS) > _READY_SUMMARIES_MAX_KEYS:
+                _SCOPE_FALLBACKS.pop(next(iter(_SCOPE_FALLBACKS)))
+    return token
+
+
+def _registry_key(session_id: str, scope: Any) -> tuple:
+    return (session_id, scope)
+
+
+def _register_pass(pending: "_PendingPass") -> None:
+    with _REGISTRY_LOCK:
+        _RUNNING_PASSES.setdefault(_registry_key(pending.window.session_id, pending.scope), []).append(pending)
+
+
+def _unregister_pass(pending: "_PendingPass") -> None:
+    key = _registry_key(pending.window.session_id, getattr(pending, "scope", None))
+    with _REGISTRY_LOCK:
+        passes = _RUNNING_PASSES.get(key)
+        if passes and pending in passes:
+            passes.remove(pending)
+        if passes is not None and not passes:
+            _RUNNING_PASSES.pop(key, None)
+
+
+def _is_registered_pending(pending: Any) -> bool:
+    key = _registry_key(getattr(getattr(pending, "window", None), "session_id", ""), getattr(pending, "scope", None))
+    with _REGISTRY_LOCK:
+        passes = _RUNNING_PASSES.get(key, ())
+        return (
+            pending in passes
+            and not pending.done.is_set()
+            and not pending.cancelled.is_set()
+        )
+
+
+def _running_for_session(session_id: str, scope: Any) -> list["_PendingPass"]:
+    with _REGISTRY_LOCK:
+        return [
+            pass_ for pass_ in _RUNNING_PASSES.get(_registry_key(session_id, scope), ())
+            if not pass_.done.is_set() and not pass_.cancelled.is_set()
+        ]
+
+
+def _prune_ready_locked(now: float) -> None:
+    """Drop expired ready summaries and evict the oldest keys past the cap (caller holds the lock)."""
+    for key, entries in list(_READY_SUMMARIES.items()):
+        fresh = [
+            entry for entry in entries
+            if entry.published_at and now - entry.published_at <= _READY_SUMMARY_TTL_SECONDS
+        ]
+        if fresh:
+            _READY_SUMMARIES[key] = fresh
+        else:
+            _READY_SUMMARIES.pop(key, None)
+    while len(_READY_SUMMARIES) > _READY_SUMMARIES_MAX_KEYS:
+        oldest = min(
+            _READY_SUMMARIES, key=lambda name: max(entry.published_at for entry in _READY_SUMMARIES[name]),
+        )
+        _READY_SUMMARIES.pop(oldest, None)
+
+
+def _publish_ready(entry: "PreparedSummary", scope: Any) -> None:
+    now = time.monotonic()
+    if not entry.published_at:
+        entry = replace(entry, published_at=now)
+    key = _registry_key(entry.session_id, scope)
+    with _REGISTRY_LOCK:
+        entries = _READY_SUMMARIES.setdefault(key, [])
+        # Keep the newest few; identical windows replace older copies.
+        entries = [
+            existing for existing in entries
+            if not (existing.compress_start == entry.compress_start
+                    and existing.identities == entry.identities)
+        ]
+        entries.append(entry)
+        _READY_SUMMARIES[key] = entries[-4:]
+        _prune_ready_locked(now)
+
+
+def _compatible_running(
+    messages: list[dict[str, Any]], session_id: str, start: int, scope: Any,
+) -> Optional["_PendingPass"]:
+    """A running pass (any state) whose window is the same start and a compatible prefix."""
+    for pending in _running_for_session(session_id, scope):
+        if _mismatch(pending.window, messages, session_id, start) is None:
+            return pending
+    return None
+
+
+def _take_ready(
+    messages: list[dict[str, Any]], session_id: str, start: int, scope: Any,
+) -> Optional["PreparedSummary"]:
+    """Pop the compatible completed summary another state published, dropping stale ones."""
+    key = _registry_key(session_id, scope)
+    with _REGISTRY_LOCK:
+        _prune_ready_locked(time.monotonic())
+        entries = list(_READY_SUMMARIES.get(key, ()))
+    kept: list["PreparedSummary"] = []
+    match: Optional[PreparedSummary] = None
+    for entry in entries:
+        miss = _mismatch(entry, messages, session_id, start)
+        if miss is not None:
+            _record("discarded", reason=miss.code, origin=_origin(entry))
+            continue
+        if match is None:
+            match = entry
+        else:
+            kept.append(entry)
+    with _REGISTRY_LOCK:
+        if kept:
+            _READY_SUMMARIES[key] = kept
+        else:
+            _READY_SUMMARIES.pop(key, None)
+    return match
+
+
+def _drop_ready(session_id: str, start: Optional[int] = None, scope: Any = None) -> None:
+    """Drop published summaries for a session scope (all of them, or those starting at *start*)."""
+    if not session_id:
+        return
+    key = _registry_key(session_id, scope)
+    with _REGISTRY_LOCK:
+        entries = _READY_SUMMARIES.get(key)
+        if not entries:
+            return
+        if start is None:
+            _READY_SUMMARIES.pop(key, None)
+            return
+        kept = [entry for entry in entries if entry.compress_start != start]
+        if kept:
+            _READY_SUMMARIES[key] = kept
+        else:
+            _READY_SUMMARIES.pop(key, None)
+
+
+def _revision_of(compressor: Any, session_id: str) -> Optional[tuple]:
+    """Current durable conversation revision for *session_id*, when the compressor has a store."""
+    getter = getattr(compressor, "_store_interface", None)
+    try:
+        store = getter() if callable(getter) else None
+        if store is None or not session_id:
+            return None
+        rev = store.messages.conversation_revision(session_id, include_lineage=True)
+        return tuple(rev.as_tuple()) if hasattr(rev, "as_tuple") else None
+    except Exception:
+        return None
+
+
+def _revision_stale(planned: Optional[tuple], current: Optional[tuple]) -> bool:
+    """True when *current* shows a change the summary planned at *planned* cannot cover.
+
+    The store revision is ``(lineage_ids, active_count, max_active_id, transcript_revision)``.
+    Appends past the rows a summary covers are the harmless tail every splice preserves verbatim
+    (issue #179 §C "preserve later tool results exactly once"), so a pure growth is NOT stale.
+    Rows removed/rewound (count or max id dropped), a changed lineage, or an in-place rewrite of
+    the same rows (same count/id, bumped transcript revision) are stale. An opaque revision
+    shape falls back to strict inequality.
+    """
+    if planned is None or current is None or planned == current:
+        return False
+    if len(planned) != 4 or len(current) != 4:
+        return True
+    p_ids, p_count, p_max, p_tx = planned
+    c_ids, c_count, c_max, c_tx = current
+    if tuple(p_ids) != tuple(c_ids):
+        return True
+    if c_count < p_count or c_max < p_max:
+        return True  # rows removed (rewound, undo, compaction)
+    if c_tx != p_tx:
+        # The session-wide transcript revision only moves on an in-place row rewrite, so a changed
+        # counter means some covered row may have been rewritten even when rows were appended too.
+        return True
+    return False
 
 
 def _message_identity(msg: Any) -> _Identity:
@@ -414,6 +642,9 @@ class PreparedCompaction:
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
         self._restored_for: Optional[str] = None  # the session whose saved summary was looked up
         self._restored_unchecked = False  # a restored candidate not yet checked against the live transcript
+        self._session_id: str = ""  # last bound session, for the process-wide overlap registry
+        self._local_scope = uuid.uuid4().hex
+        self._scope: Any = self._local_scope
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -437,6 +668,10 @@ class PreparedCompaction:
             _record("discarded", reason=code, origin=_origin(entry))
         dropped = entry or (pending.window if pending is not None else None)
         if dropped is not None:
+            _drop_ready(dropped.session_id, dropped.compress_start, self._scope)
+            _session = getattr(self, "_session_id", "")
+            if code == "user_reset" and _session:
+                _drop_ready(_session, None, self._scope)
             logger.info(
                 "prepared compaction: dropped session=%s window=%d-%d reason=%s%s", dropped.session_id,
                 dropped.compress_start, dropped.compress_end, reason, "" if entry is not None else " (pass running)",
@@ -478,6 +713,8 @@ class PreparedCompaction:
         """Load the summary a closed chat saved for the bound session (once per session) as the candidate, and
         delete the row: the summary is used or discarded once, by this state. A summary held in memory wins."""
         session_id = getattr(compressor, "_session_id", "")
+        if session_id:
+            self._session_id = session_id
         if not session_id or self._restored_for == session_id:
             return
         self._restored_for = session_id
@@ -541,12 +778,11 @@ class PreparedCompaction:
             return False
         with self._lock:
             entry, pending = self._entry, self._pending
-        return (
-            entry is None
-            and pending is not None
-            and not pending.done.is_set()
-            and not pending.cancelled.is_set()
-        )
+        if entry is None and pending is not None and not pending.done.is_set() and not pending.cancelled.is_set():
+            return True
+        if entry is not None:
+            return False
+        return bool(self._session_id and _running_for_session(self._session_id, self._scope))
 
     def has_ready_candidate(self) -> bool:
         """True when a completed prepared summary is waiting to be spliced by the next
@@ -566,34 +802,55 @@ class PreparedCompaction:
             return None
         with self._lock:
             entry, pending = self._entry, self._pending
-        if entry is not None or pending is None:
+        if entry is not None:
             return None
-        if pending.done.is_set() or pending.cancelled.is_set():
+        if pending is not None and not pending.done.is_set() and not pending.cancelled.is_set():
+            if _mismatch(pending.window, messages, session_id, start) is None:
+                return pending
             return None
-        if _mismatch(pending.window, messages, session_id, start) is not None:
-            return None
-        return pending
+        # No pass in this state: an overlapping prefix pass running in another state of the same
+        # session is compatible work and must be waited for, not duplicated.
+        return _compatible_running(messages, session_id, start, self._scope)
 
     def is_pass_running(self, pending: _PendingPass) -> bool:
         """True only while *pending* is still the active, uncompleted, uncancelled pass."""
         with self._lock:
-            return (
+            if (
                 self._pending is pending
                 and not pending.done.is_set()
                 and not pending.cancelled.is_set()
-            )
+            ):
+                return True
+        return _is_registered_pending(pending)
 
     def take(
         self, messages: list[dict[str, Any]], session_id: str, start: int, *, eligible: bool,
+        compressor: Any = None,
     ) -> Optional[PreparedSummary]:
         """The completed candidate when it still covers the same messages after ``compress()``'s head, else
         what a running pass whose window does publishes while this compaction waits for it, else None. Either way the state is
-        cleared and a running pass is cancelled: this compaction consumes or supersedes it."""
+        cleared and a running pass is cancelled: this compaction consumes or supersedes it.
+
+        Overlap-aware (issue #179 §C): a compatible prefix pass running in another state of the same
+        session is waited for rather than duplicated, and a compatible summary another state published
+        is reusable when it still matches *messages*. A result whose conversation revision is older
+        than the current one (or whose window no longer matches) is discarded, never spliced.
+        """
         self._count_unspliced()
+        if session_id:
+            self._session_id = session_id
+        if compressor is not None:
+            self._scope = _registry_scope(compressor, self._local_scope)
         with self._lock:
             entry, pending = self._entry, self._pending
             self._entry = None
             boundaries = self._boundaries
+        if entry is None and eligible:
+            entry = _take_ready(messages, session_id, start, self._scope)
+        is_foreign = False
+        if entry is None and pending is None and eligible:
+            pending = _compatible_running(messages, session_id, start, self._scope)
+            is_foreign = pending is not None
         reason = None if eligible else _Miss(
             "provider_context" if self._needs_provider_context else "fresh_required", "fresh summary required",
         )
@@ -607,6 +864,12 @@ class PreparedCompaction:
                     with pending.clock.share_with_waiter():
                         entry, reason = self._await(pending)
                     waited = time.monotonic() - wait_started
+                    if entry is None and is_foreign:
+                        # The pass belonged to another state of this session: its published
+                        # summary is in the process-wide ready table.
+                        foreign = _take_ready(messages, session_id, start, self._scope)
+                        if foreign is not None and foreign.identities == pending.window.identities:
+                            entry, reason = foreign, None
                     if entry is None and self._boundaries != boundaries:
                         # The pass published, then a boundary dropped it before this wait read it: a discard,
                         # already counted by the boundary, not a failed pass.
@@ -615,6 +878,11 @@ class PreparedCompaction:
                     reason = _Miss(
                         "running_not_fit", "running pass does not fit",
                     ) if pending is not None else _Miss("none", "no candidate")
+            if reason is None and entry is not None:
+                if entry.revision is not None and compressor is not None:
+                    current_rev = _revision_of(compressor, session_id)
+                    if _revision_stale(entry.revision, current_rev):
+                        reason = _Miss("stale_revision", "conversation changed under the prepared window")
             if reason is None and entry is not None:
                 reason = _no_shrink(entry, messages, start)
         finally:
@@ -686,6 +954,8 @@ class PreparedCompaction:
 
     def _blocked(self, agent: Any, compressor: Any, origin: str, *, tokens: Any = None,
                  messages: Optional[list[dict[str, Any]]] = None) -> bool:
+        self._session_id = getattr(compressor, "_session_id", "") or self._session_id
+        self._scope = _registry_scope(compressor, self._local_scope)
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
@@ -748,6 +1018,20 @@ class PreparedCompaction:
             working, _pruned, start, end = compressor._plan_compaction_window(messages)
             if start >= end:
                 return None
+            session_id = getattr(compressor, "_session_id", "") or ""
+            self._session_id = session_id or self._session_id
+            # Another state of this session (turn handoff / detached pass) may already hold a
+            # compatible completed summary or a compatible running pass: reuse/wait instead of
+            # starting a duplicate pass for an overlapping prefix (issue #179 §C).
+            if session_id:
+                ready = _take_ready(working, session_id, start, self._scope)
+                if ready is not None:
+                    with self._lock:
+                        if self._entry is None:
+                            self._entry = ready
+                            return None
+                if _compatible_running(working, session_id, start, self._scope) is not None:
+                    return None
             worker = _worker_copy(compressor)
             # Same handoff rehydration and window rows compress() uses (mutates only the worker).
             scan = worker._scan_window_handoffs(working, start, end, working[start:end])
@@ -768,6 +1052,9 @@ class PreparedCompaction:
                     _slots.release()
                     return None
                 token = self._pending = _PendingPass(window)
+            token.revision = _revision_of(compressor, compressor._session_id)
+            token.scope = self._scope
+            _register_pass(token)
             # The pass summarizes the window's ORIGINAL rows and writes nothing: the splicing compaction
             # archives what it replaces once its summary is adopted (summarize first, archive after).
             from agent.context_compressor_window import summary_view
@@ -789,6 +1076,7 @@ class PreparedCompaction:
                 with self._lock:
                     if self._pending is token:
                         self._pending = None
+                _unregister_pass(token)
                 token.done.set()
                 _slots.release()
             logger.debug("prepared compaction: maybe_prepare failed", exc_info=True)
@@ -826,6 +1114,7 @@ class PreparedCompaction:
                     summary, worker._previous_summary,
                     call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE},
                     telemetry={key: telemetry.get(key) for key in _SUMMARY_CALL_TELEMETRY},
+                    revision=getattr(token, "revision", None),
                 )
                 logger.info("prepared compaction: pass completed session=%s window=%d-%d in %.1fs",
                             window.session_id, window.compress_start, window.compress_end, time.monotonic() - started)
@@ -853,6 +1142,9 @@ class PreparedCompaction:
                         self._retry_after = max(
                             worker._summary_failure_cooldown_until, time.monotonic() + _FAILED_PASS_BACKOFF_SECONDS,
                         )
+            if entry is not None and not token.cancelled.is_set():
+                _publish_ready(entry, token.scope)  # visible to another state/agent of the same session
+            _unregister_pass(token)
             token.done.set()
             _slots.release()
             _record(

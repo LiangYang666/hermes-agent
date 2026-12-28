@@ -1,0 +1,14 @@
+{
+  "c0_over_checkpoint_requests": 0,
+  "c0_over_continuation_has_checkpoint": false,
+  "c1_over_checkpoint_requests": 0,
+  "c1_over_continuation_has_checkpoint": false,
+  "deferral_guard_rescue_outcome": "deferred",
+  "description": "Behaviour before issue hermes-studio #179 (build8/build9): a deferred marker short-circuits the final pre-send check into a soft defer; soft deferrals carry a non-empty error and settle as failed; the over-window forced pass runs only the blocking local summarizer with no explicit compaction_trigger request or checkpointed continuation; status frames carry no structured compaction object. On this fixed branch every check here intentionally fails (exit 1), proving the behaviour changed.",
+  "expect": "baseline",
+  "soft_deferral_result_has_error": true,
+  "soft_deferral_settled_outcome": "failed",
+  "soft_deferral_status_phases": [],
+  "status_fields_exact": false,
+  "status_kind_compaction": false
+}

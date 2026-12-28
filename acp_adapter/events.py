@@ -15,7 +15,7 @@ _PLAN_STATUS = {"pending": "pending", "in_progress": "in_progress", "completed":
 
 
 def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = None,
-                       truncated: Any = None, **_kwargs: Any) -> Any | None:
+                       truncated: Any = None, compaction: Any = None, **_kwargs: Any) -> Any | None:
     """A Hermes status line as the ACP frame a host can read — or None when it carries nothing.
 
     WHY THIS SHAPE. ACP has no status object, and inventing a ``sessionUpdate`` type would be
@@ -39,6 +39,12 @@ def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = Non
     ``statusKind`` is the producer's structured kind (see :data:`STATUS_KINDS`); it is written
     verbatim so a host can branch on ``memory`` / ``compacting`` / ``compacted`` instead of
     pattern-matching English text. It defaults to ``lifecycle``, keeping old callers unchanged.
+
+    ``compaction`` (issue #179 §4.5) is the structured compaction object
+    ``{id, phase, method, fallbackReason, elapsedMs, adopted, retained, retryable}``. When it is
+    present the frame's ``statusKind`` is the single unified value ``compaction`` and the object
+    rides beside the sentence; hosts that do not know the key render exactly what they drew
+    before (an empty thought chunk with a status line).
     """
     import acp as _acp
     line = str(text or "").strip()
@@ -46,6 +52,18 @@ def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = Non
         return None
     update = _acp.update_agent_thought_text("")
     payload: dict[str, Any] = {"kind": "status", "statusKind": str(kind or "lifecycle"), "text": line}
+    if isinstance(compaction, dict):
+        payload["statusKind"] = "compaction"
+        payload["compaction"] = {
+            "id": compaction.get("id"),
+            "phase": compaction.get("phase"),
+            "method": compaction.get("method"),
+            "fallbackReason": compaction.get("fallbackReason"),
+            "elapsedMs": compaction.get("elapsedMs"),
+            "adopted": bool(compaction.get("adopted")),
+            "retained": compaction.get("retained"),
+            "retryable": compaction.get("retryable"),
+        }
     if isinstance(items, (list, tuple)) and items:
         payload["items"] = list(items)
     if truncated:
