@@ -119,11 +119,29 @@ def _strip_marker_for_comparison(msgs: Any) -> Any:
 def _emit_compaction_terminal(agent: Any, *, committed: bool) -> None:
     """Emit the structured terminal edge for a started compaction.
     Only a durable commit may use the success text; aborts/contenders/stale stops use the
-    explicit non-success wording while keeping the ``compacted`` kind clients key on."""
+    explicit non-success wording while keeping the ``compacted`` kind clients key on.
+
+    Issue #179 §4.5: ``completed`` (``adopted=True``) is emitted only here, after the commit /
+    adoption edge; an abort is ``cancelled`` with the retained input and retry guidance."""
+    from agent.compaction_status import current
+
     status_callback = getattr(agent, "status_callback", None)
-    if not status_callback:
+    emit_kind = getattr(agent, "_emit_status_kind", None)
+    if not status_callback and not callable(emit_kind):
         return
     message = COMPACTION_DONE_STATUS if committed else COMPACTION_ABORTED_STATUS
+    run = current(agent)
+    compaction = None
+    if run is not None:
+        compaction = (
+            run.mark("completed", adopted=True, retained="turn")
+            if committed
+            else run.mark("cancelled", retained="turn", retryable=True)
+        )
+    if compaction is not None and callable(emit_kind):
+        with _swallow('status_callback error in compaction completion', exc_info=True):
+            emit_kind("compacted", message, origin="compaction_terminal", extra={"compaction": compaction})
+        return
     with _swallow('status_callback error in compaction completion', exc_info=True):
         status_callback("compacted", message)
 
@@ -3894,7 +3912,20 @@ def _announce_compression_start(
             agent.context_compressor, phase="compress", default_message=status, approx_tokens=approx_tokens,
             message_count=message_count, model=agent.model, focus_topic=focus_topic,
         )
-    if status:
+    from agent.compaction_status import begin, current
+    from agent.native_manual_compaction import automatic_native_checkpoint_eligible
+
+    method = "local_summary"
+    if not force and automatic_native_checkpoint_eligible(agent):
+        method = "native_checkpoint"
+    run = current(agent)
+    if run is None or run.terminal:
+        run = begin(agent, method=method, emit=False)
+    started_payload = run.mark("started", method=method)
+    emit_kind = getattr(agent, "_emit_status_kind", None)
+    if status and callable(emit_kind):
+        emit_kind("compacting", status, origin="compaction_start", extra={"compaction": started_payload})
+    elif status:
         agent._emit_status(status)
     if lifecycle is None:
         lifecycle = CompactionLifecycle(
@@ -4186,6 +4217,11 @@ def compress_context(
 
             record_compaction_commit(
                 agent, trigger=trigger, history_key_before=_pre_commit_history_key,
+            )
+        _decision = getattr(agent, "_last_native_checkpoint_decision", None)
+        if isinstance(_decision, dict):
+            _decision["commit_outcome"] = (
+                "committed" if lifecycle.commit_status == "committed" else "aborted"
             )
         # A rewrite that survived a later bookkeeping failure is still what the model sees: count it as saved.
         rewritten = commit.compacted_in_place or compressed is not messages

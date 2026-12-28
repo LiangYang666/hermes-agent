@@ -1254,7 +1254,8 @@ class GatewayTurnProgressMixin:
         except Exception:
             logger.debug("Failed to attach session title callback", exc_info=True)
 
-    def _status_callback_sync(self, event_type: str, message: str, *, items=None, truncated: bool = False) -> None:
+    def _status_callback_sync(self, event_type: str, message: str, *, items=None, truncated: bool = False,
+                              compaction=None) -> None:
         from gateway.run import _prepare_gateway_status_message, _redact_gateway_user_facing_secrets, _send_or_update_status_coro
         from gateway.run_status_filter import status_chat_type
         from gateway.warning_notifications import is_warning_status, render_notification
@@ -1283,13 +1284,19 @@ class GatewayTurnProgressMixin:
         def present():
             if local_viewer_turn(self):
                 from agent.conversation_compression import compaction_status_kind
-                update = {"kind": compaction_status_kind(event_type, prepared), "text": prepared}
+                view_kind = compaction_status_kind(event_type, prepared)
+                update = {"kind": view_kind, "text": prepared}
                 # Structured detail beside the sentence (the recall items behind 「recalled 8
                 # memories」): its own line is unverifiable on its own, and a client that does not
                 # know the keys draws exactly what it drew before.
                 if isinstance(items, (list, tuple)) and items:
                     update["items"] = list(items)
                     update["truncated"] = bool(truncated)
+                # Issue #179 §4.5: structured compaction state rides the same status frame; a host
+                # that knows the key renders one in-place status, an old one ignores it.
+                if isinstance(compaction, dict):
+                    update["compaction"] = dict(compaction)
+                    update["kind"] = "compaction"
                 self._publish_execution("status.update", update)
                 return
             fut = self._schedule(

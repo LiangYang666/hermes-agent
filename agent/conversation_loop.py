@@ -1175,8 +1175,8 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
             "compression exhaustion", block if isinstance(block, str) else "unknown guard", session,
         )
         _final = (
-            "Context compression is temporarily paused after a recent failed attempt. Please retry "
-            "in a moment — compression will resume automatically (or run /compress to force a retry now)."
+            "Context compression is temporarily paused after a recent failed attempt. Your message was "
+            "saved and this turn did not run; retry in a moment or run /compress to force it now."
         )
     else:
         holder = getattr(agent, "_compression_skipped_due_to_lock", None)
@@ -1185,17 +1185,36 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
             "counting as compression exhaustion", session, holder if isinstance(holder, str) else "unconfirmed",
         )
         _final = (
-            "Context compression is already running for this session. Please retry in a moment — "
-            "your next message will be processed once the concurrent compression finishes."
+            "Context compression is already running for this session. Your message was saved and this "
+            "turn did not run; retry once the running compaction finishes or run /compress to force it now."
         )
     try:
         agent._flush_status_buffer()
     except Exception:
         pass
-    return _partial_turn_result(
+    # Issue #179 §4.5: show what the turn is waiting for, then the terminal edge names the
+    # retained input and the explicit retry guidance (never a promise of automatic processing).
+    try:
+        from agent.compaction_status import begin, current
+
+        prepared = getattr(getattr(agent, "context_compressor", None), "prepared_compaction", None)
+        method = "prepared_summary" if getattr(prepared, "has_running_pass", lambda: False)() else "local_summary"
+        run = current(agent)
+        if run is None or run.terminal:
+            run = begin(agent, method=method, emit=False)
+        run.waiting(retained="new_input")
+        run.cancelled(retained="new_input", retryable=True)
+    except Exception:
+        pass
+    result = _partial_turn_result(
         _final, messages, api_call_count,
         failed=False, compression_deferred=True, session_id=agent.session_id,
+        retained="new_input", accepted_input=True, retryable=True,
     )
+    # A soft deferral is not a failure: keep the sentence in ``final_response`` and do not
+    # carry an ``error`` that settlement would classify as a failed turn.
+    result.pop("error", None)
+    return result
 
 
 def _provider_overflow_exhausted_result(

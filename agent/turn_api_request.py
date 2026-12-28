@@ -208,9 +208,17 @@ def build_request_payload(
     if deferred_pressure is not None:
         if not one_shot_cap:  # middleware may lower the cap of this request only
             note_output_reserve(agent, max(planned_reserve, _output_reserve(agent, api_kwargs)))
+        # Issue #179: the shared policy's final pre-send check runs BEFORE the deferral guard.
+        # When the policy can rescue (one forced preflight compaction, or waiting for a compatible
+        # in-flight pass that will commit) the turn recovers and the request is rebuilt; only when
+        # the policy cannot rescue it and the deferred wire request still does not fit does the
+        # turn defer softly — and a soft deferral is never settled as failed.
+        _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
         if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
             raise RequestDeferred(agent.session_id)
-        _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+        from agent.compaction_status import emit_resumed_if_needed
+
+        emit_resumed_if_needed(agent)
     from agent.prompt_cache_clock import record_attempt_sent
     record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(
