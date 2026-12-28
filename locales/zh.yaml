@@ -55,6 +55,14 @@ approval:
     second_one: "{count} 秒"
     second_other: "{count} 秒"
 gateway:
+  refresh:
+    done: "✓ 已排队刷新 — 下一回合会按当前记忆、技能和上下文文件重建系统提示词。对话历史、会话身份和固定工具保持不动；预计有一次前缀缓存未命中。"
+    done_all: "✓ 已为 {count} 个会话排队刷新 — 各自在下一回合重建系统提示词（每个会话一次前缀缓存未命中；历史保留）。"
+    no_match: "没有匹配 {arg!r} 的会话。"
+    no_session: "会话 {session} 还没有已存对话 — 未排队任何刷新。"
+    scope_profile: "此配置下的每个会话"
+    all_detail: "刷新此配置下所有有已存提示词的会话（{count} 个）。每个会话下一回合会付出一次提示缓存中断。"
+    all_refused: "请在消息聊天里确认 `/refresh all`。这里可以 `/refresh <会话前缀>` 逐个刷新，或在终端运行 `hermes sessions refresh-prompts`。"
   approval_expired: "⚠️ 批准已过期（代理不再等待）。请让代理重试。"
   draining: "⏳ 正在等待 {count} 个活跃代理结束后重启..."
   goal_cleared: "✓ 目标已清除。"

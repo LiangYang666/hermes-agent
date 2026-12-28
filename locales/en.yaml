@@ -58,6 +58,14 @@ approval:
     second_other: "{count} seconds"
 
 gateway:
+  refresh:
+    done: "✓ Refresh queued — the next turn will rebuild the system prompt from current memory, skills and context files. Conversation history, session identity and pinned tools are unchanged; expect one prompt-cache miss."
+    done_all: "✓ Refresh queued for {count} session(s) — each rebuilds its system prompt on its next turn (one prompt-cache miss per session; history is kept)."
+    no_match: "No session matches {arg!r}."
+    no_session: "Session {session} has no stored conversation yet — nothing was queued."
+    scope_profile: "every session in this profile"
+    all_detail: "Refresh every session in this profile with a stored prompt ({count} session(s)). Each pays one prompt-cache break on its next turn."
+    all_refused: "Confirm `/refresh all` from a messaging chat. Here: `/refresh <session-prefix>` per session, or `hermes sessions refresh-prompts` in a terminal."
   approval_expired: "⚠️ Approval expired (agent is no longer waiting). Ask the agent to try again."
   draining: "⏳ Draining {count} active agent(s) before restart..."
   goal_cleared: "✓ Goal cleared."

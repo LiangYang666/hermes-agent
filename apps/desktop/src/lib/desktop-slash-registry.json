@@ -67,6 +67,8 @@
   "/reasoning": null,
   "/redraw": "terminal",
   "/refine": null,
+  "/refresh": null,
+  "/refresh-prompts": null,
   "/reload": "advanced",
   "/reset": null,
   "/restart": "messaging",
