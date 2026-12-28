@@ -984,29 +984,69 @@ def run_preflight_compression(
     _compression_cooldown = getattr(
         compressor, "get_active_compression_failure_cooldown", lambda: None
     )()
+    # #180 D: a one-shot forced preflight armed by the deferred-continuation resolver may
+    # adopt a ready prepared summary even while the summary-failure cooldown is armed.
+    _from_continuation = bool(getattr(agent, "_force_preflight_compaction", False))
+    if _from_continuation:
+        try:
+            agent._force_preflight_compaction = False
+        except Exception:
+            pass
+    _forceful = provider_overflow_preflight or _from_continuation
+    _native_decision = None
+    if (
+        _eligible
+        and not provider_overflow_preflight
+        and not _from_continuation
+        and not _review_fork_first_request_pending(agent)
+        and not _compression_cooldown
+    ):
+        from agent.compaction.decision import (
+            METHOD_INLINE_NATIVE, decide_compaction,
+        )
+
+        _native_decision = decide_compaction(
+            agent, pressure_tokens=request_pressure_tokens, messages=v.messages, trigger="pre_api",
+            system_message=system_message,
+        )
+        if _native_decision.method == METHOD_INLINE_NATIVE:
+            # Ordinary request + reserve + margin fits with native context_management;
+            # do not start a blocking local summary before the send.
+            return v
+    _explicit_checkpoint = (
+        _native_decision is not None and _native_decision.method == "explicit_native_checkpoint"
+    )
     if (
         _eligible
         and not _review_fork_first_request_pending(agent)
-        and (not v._preflight_compression_blocked or provider_overflow_preflight)
-        and (not defer_preflight(request_pressure_tokens) or provider_overflow_preflight)
-        and not _compression_cooldown
+        and (not v._preflight_compression_blocked or _forceful)
+        and (not defer_preflight(request_pressure_tokens) or _forceful)
+        and ((not _compression_cooldown) or _forceful)
         and (
-            compressor.should_compress(request_pressure_tokens, ignore_cooldown=True)
-            if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
-            else compressor.should_compress(request_pressure_tokens)
+            _from_continuation
+            or (
+                compressor.should_compress(request_pressure_tokens, ignore_cooldown=True)
+                if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
+                else compressor.should_compress(request_pressure_tokens)
+            )
         )
-        and not defer_for_running_prepared(
-            agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight
+        and (
+            _explicit_checkpoint
+            or _from_continuation
+            or not defer_for_running_prepared(
+                agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight
+            )
         )
     ):
-        _pre_action = _relief_before_summary(
-            agent, v, compressor, request_pressure_tokens, provider_overflow_preflight,
-            turn_compaction_guard, turn_start, effective_task_id, _maybe_grow_local_window,
-        )
-        if _pre_action != "fallthrough" and moa_prepared_request is not None:
-            v.pending_moa_prepared_request = moa_prepared_request
-        if _pre_action is not None:
-            return _done(_pre_action)
+        if not _explicit_checkpoint and not _from_continuation:
+            _pre_action = _relief_before_summary(
+                agent, v, compressor, request_pressure_tokens, provider_overflow_preflight,
+                turn_compaction_guard, turn_start, effective_task_id, _maybe_grow_local_window,
+            )
+            if _pre_action != "fallthrough" and moa_prepared_request is not None:
+                v.pending_moa_prepared_request = moa_prepared_request
+            if _pre_action is not None:
+                return _done(_pre_action)
         agent._deferred_prepared_pass = None
         v.compression_attempts += 1
         # Compression is running: reset the blocked-overflow warning dedup so a
@@ -1045,10 +1085,13 @@ def run_preflight_compression(
         )
         _detached_steers = detach_undispatched_steer_rows(agent, v.messages)
         try:
+            _compress_kwargs = (
+                {"force": True} if _from_continuation
+                else ({"bypass_cooldown": True} if provider_overflow_preflight else {})
+            )
             v.messages, v.active_system_prompt = agent._compress_context(
                 v.messages, system_message, approx_tokens=request_pressure_tokens,
-                task_id=effective_task_id, trigger="pre_api",
-                **({"bypass_cooldown": True} if provider_overflow_preflight else {}),
+                task_id=effective_task_id, trigger="pre_api", **_compress_kwargs,
             )
             if is_interrupt_requested(agent):
                 # Stop wins: a pass cut short by Stop proves nothing (even if a timeout raced
@@ -1240,22 +1283,35 @@ def compress_after_tool_results(
         and not turn_compaction_guard.admits_skip(agent, _real_tokens)
         and _compressor.should_compress(_real_tokens)
     ):
-        if defer_for_running_prepared(agent, messages, _real_tokens):
+        # Unified scheduling (#168/#178/#182): native-capable safe requests go out with
+        # context_management; explicit checkpoint is chosen before waiting on/starting text work.
+        from agent.compaction.decision import (
+            METHOD_EXPLICIT_CHECKPOINT, METHOD_INLINE_NATIVE, decide_compaction,
+        )
+
+        _decision = decide_compaction(
+            agent, pressure_tokens=_real_tokens, messages=messages, trigger="post_tool",
+            system_message=active_system_prompt or "",
+        )
+        if _decision.method == METHOD_INLINE_NATIVE:
             return _verdict(False)
-        _projected = _project_instead_of_summary(
-            agent, _compressor, messages, active_system_prompt, current_turn_user_idx, effective_task_id,
-            current_pressure_tokens=_real_tokens,
-            request_context=_unstamped_request_context(
-                messages, current_turn_user_idx, ext_prefetch_cache or "", plugin_user_context or "",
-            ))
-        if _projected is not messages:
-            messages = _projected
-            return _verdict(False)
-        # Only a real tool-result jump that local projection couldn't absorb needs a new worker.
-        if _anchored is not None and not turn_compaction_guard.paused and defer_for_running_prepared(
-            agent, messages, _real_tokens, start_after_jump=True,
-        ):
-            return _verdict(False)
+        if _decision.method != METHOD_EXPLICIT_CHECKPOINT:
+            if defer_for_running_prepared(agent, messages, _real_tokens):
+                return _verdict(False)
+            _projected = _project_instead_of_summary(
+                agent, _compressor, messages, active_system_prompt, current_turn_user_idx, effective_task_id,
+                current_pressure_tokens=_real_tokens,
+                request_context=_unstamped_request_context(
+                    messages, current_turn_user_idx, ext_prefetch_cache or "", plugin_user_context or "",
+                ))
+            if _projected is not messages:
+                messages = _projected
+                return _verdict(False)
+            # Only a real tool-result jump that local projection couldn't absorb needs a new worker.
+            if _anchored is not None and not turn_compaction_guard.paused and defer_for_running_prepared(
+                agent, messages, _real_tokens, start_after_jump=True,
+            ):
+                return _verdict(False)
         agent._deferred_prepared_pass = None
         compression_attempts += 1
         # Compression is running: reset blocked-overflow warning dedup so a

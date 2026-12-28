@@ -999,6 +999,19 @@ def _chat_messages_to_responses_input(
     # produced (#90976).
     if not native_compaction_eligible:
         return items
+    # #180 A: once a native checkpoint covers older history, the ordinary request must not
+    # replay the bulk it replaced. Oversized tool outputs become a bounded HEAD/TAIL view
+    # with an omitted/recoverable pointer (spillover archive); plaintext history stays whole.
+    from agent.compaction.bounded import bound_tool_result_content
+    from session_rules.checkpoints import has_compaction_checkpoint
+
+    if has_compaction_checkpoint(items):
+        for item in items:
+            if (item.get("type") == "function_call_output"
+                    and isinstance(item.get("output"), str) and item["output"]):
+                item["output"] = bound_tool_result_content(
+                    item["output"], tool_call_id=str(item.get("call_id") or "tool_result"),
+                )
     from agent.compaction.native_compaction import prune_pre_checkpoint_items
     return prune_pre_checkpoint_items(items, item_sources=item_sources)
 

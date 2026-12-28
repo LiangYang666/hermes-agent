@@ -514,13 +514,10 @@ def has_new_native_compaction_checkpoint(
     return bool(new_payloads) and bool(new_payloads - _checkpoint_payloads(original_messages))
 
 
-def _resolve_native_manual_route(
-    agent: Any, *, force: bool, focus_topic: Optional[str],
+def _resolve_native_compaction_route(
+    agent: Any,
 ) -> Optional[tuple[bool, bool, Any, list]]:
-    """Return ``(is_codex_backend, is_xai_responses, endpoint, context_management)`` when manual
-    ``/compress`` should try native ``compaction_trigger``, else ``None``."""
-    if not force or (focus_topic or "").strip():
-        return None
+    """Return the native route payload whenever this agent can send a checkpoint request."""
     if getattr(agent, "api_mode", None) != "codex_responses":
         return None
     if not bool(getattr(agent, "_codex_reasoning_replay_enabled", True)):
@@ -542,6 +539,16 @@ def _resolve_native_manual_route(
     if not context_management:
         return None
     return is_codex_backend, is_xai_responses, endpoint, context_management
+
+
+def _resolve_native_manual_route(
+    agent: Any, *, force: bool, focus_topic: Optional[str],
+) -> Optional[tuple[bool, bool, Any, list]]:
+    """Return ``(is_codex_backend, is_xai_responses, endpoint, context_management)`` when manual
+    ``/compress`` should try native ``compaction_trigger``, else ``None``."""
+    if not force or (focus_topic or "").strip():
+        return None
+    return _resolve_native_compaction_route(agent)
 
 
 def _extract_compaction_items(
@@ -594,18 +601,17 @@ def _build_compacted_messages(
     return compacted
 
 
-def try_native_manual_compaction(
+def _run_native_compaction_request(
     agent: Any,
     messages: list[dict[str, Any]],
     *,
     system_message: Optional[str],
-    force: bool,
-    focus_topic: Optional[str],
+    route: Optional[tuple[bool, bool, Any, list]],
     check_stale: Optional[Callable[[Any], None]] = None,
+    bound_large_tool_results: bool = False,
 ) -> Optional[list[dict[str, Any]]]:
-    """Attempt manual compaction via Responses ``compaction_trigger``; returns checkpointed
-    messages or ``None`` to fall back to the local summarizer."""
-    if not messages:
+    """Send one Responses ``compaction_trigger`` request and adopt the returned checkpoint."""
+    if not messages or route is None:
         return None
 
     # Keep heavy runtime imports lazy so importing conversation_compression never pulls
@@ -620,10 +626,6 @@ def try_native_manual_compaction(
     done = threading.Event()
     watcher: Optional[threading.Thread] = None
     try:
-        route = _resolve_native_manual_route(agent, force=force, focus_topic=focus_topic)
-        if route is None:
-            return None
-
         is_codex_backend, is_xai_responses, endpoint, context_management = route
         from agent.codex_responses_adapter import _classify_responses_issuer, _wire_model_identity
         from agent.codex_runtime import _consume_codex_event_stream
@@ -632,7 +634,12 @@ def try_native_manual_compaction(
         from agent.transports.codex import ResponsesApiTransport
 
         sys_prompt = system_message or getattr(agent, "_cached_system_prompt", "") or ""
-        api_messages = ([{"role": "system", "content": sys_prompt}] if sys_prompt else []) + list(messages)
+        wire_messages = messages
+        if bound_large_tool_results:
+            from agent.compaction.bounded import bound_checkpoint_messages
+
+            wire_messages = bound_checkpoint_messages(messages)
+        api_messages = ([{"role": "system", "content": sys_prompt}] if sys_prompt else []) + list(wire_messages)
         prepare_fn = getattr(agent, "_prepare_messages_for_non_vision_model", None)
         if callable(prepare_fn):
             api_messages = prepare_fn(api_messages)
@@ -760,6 +767,47 @@ def try_native_manual_compaction(
             watcher.join(timeout=0.5)
 
 
+def try_native_manual_compaction(
+    agent: Any,
+    messages: list[dict[str, Any]],
+    *,
+    system_message: Optional[str],
+    force: bool,
+    focus_topic: Optional[str],
+    check_stale: Optional[Callable[[Any], None]] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Attempt manual compaction via Responses ``compaction_trigger``; returns checkpointed
+    messages or ``None`` to fall back to the local summarizer."""
+    route = _resolve_native_manual_route(agent, force=force, focus_topic=focus_topic)
+    return _run_native_compaction_request(
+        agent, messages, system_message=system_message, route=route, check_stale=check_stale,
+    )
+
+
+def try_native_checkpoint_compaction(
+    agent: Any,
+    messages: list[dict[str, Any]],
+    *,
+    system_message: Optional[str],
+    reason: Optional[str] = None,
+    check_stale: Optional[Callable[[Any], None]] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Automatic-path explicit native checkpoint (#179/#182).
+
+    Sends ``compaction_trigger`` *without* touching manual ``/compress`` or focus semantics;
+    oversized tool results are bounded (HEAD/TAIL + recoverable spillover pointer) on the wire
+    while the returned transcript keeps full plaintext. Returns ``None`` to fall back locally.
+    """
+    route = _resolve_native_compaction_route(agent)
+    if route is None:
+        return None
+    logger.info("Native checkpoint compaction requested (%s)", reason or "automatic pressure")
+    return _run_native_compaction_request(
+        agent, messages, system_message=system_message, route=route, check_stale=check_stale,
+        bound_large_tool_results=True,
+    )
+
+
 def wrap_compress_with_native_manual(
     agent: Any,
     compress_fn: Callable[..., Any],
@@ -768,9 +816,31 @@ def wrap_compress_with_native_manual(
     force: bool,
     focus_topic: Optional[str],
     check_stale: Optional[Callable[[Any], None]] = None,
+    trigger: Optional[str] = None,
+    approx_tokens: Optional[int] = None,
 ) -> Callable[..., Any]:
     """Wrap ``compress_fn`` so native ``compaction_trigger`` runs first inside ``_run_summary_dispatch``."""
-    if not force or (focus_topic or "").strip():
+    focus = bool((focus_topic or "").strip())
+    if not force and not focus and trigger in ("post_tool", "pre_api", "overflow"):
+        def _auto_dispatch(msgs: list[dict[str, Any]], **kw: Any) -> Any:
+            from agent.compaction.decision import METHOD_EXPLICIT_CHECKPOINT, decide_compaction
+
+            pressure = approx_tokens if approx_tokens is not None else kw.get("current_tokens")
+            decision = decide_compaction(
+                agent, pressure_tokens=pressure, messages=msgs, trigger=trigger,
+                system_message=system_message,
+            )
+            if decision.method == METHOD_EXPLICIT_CHECKPOINT:
+                compacted = try_native_checkpoint_compaction(
+                    agent, msgs, system_message=system_message,
+                    reason=f"{trigger}:{decision.reason}", check_stale=check_stale,
+                )
+                if compacted is not None:
+                    return compacted
+            return compress_fn(msgs, **kw)
+
+        return _auto_dispatch
+    if not force or focus:
         return compress_fn
 
     def _dispatch(msgs: list[dict[str, Any]], **kw: Any) -> Any:

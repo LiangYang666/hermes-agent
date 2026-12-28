@@ -15,7 +15,7 @@ _PLAN_STATUS = {"pending": "pending", "in_progress": "in_progress", "completed":
 
 
 def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = None,
-                       truncated: Any = None, **_kwargs: Any) -> Any | None:
+                       truncated: Any = None, compaction: Any = None, **_kwargs: Any) -> Any | None:
     """A Hermes status line as the ACP frame a host can read — or None when it carries nothing.
 
     WHY THIS SHAPE. ACP has no status object, and inventing a ``sessionUpdate`` type would be
@@ -46,6 +46,20 @@ def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = Non
         return None
     update = _acp.update_agent_thought_text("")
     payload: dict[str, Any] = {"kind": "status", "statusKind": str(kind or "lifecycle"), "text": line}
+    if isinstance(compaction, dict):
+        # Issue #179 §4.5: the structured compaction object rides beside the sentence and the
+        # frame's statusKind is the single unified value ``compaction``.
+        payload["statusKind"] = "compaction"
+        payload["compaction"] = {
+            "id": compaction.get("id"),
+            "phase": compaction.get("phase"),
+            "method": compaction.get("method"),
+            "fallbackReason": compaction.get("fallbackReason"),
+            "elapsedMs": compaction.get("elapsedMs"),
+            "adopted": bool(compaction.get("adopted")),
+            "retained": compaction.get("retained"),
+            "retryable": compaction.get("retryable"),
+        }
     if isinstance(items, (list, tuple)) and items:
         payload["items"] = list(items)
     if truncated:
