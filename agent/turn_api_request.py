@@ -144,6 +144,21 @@ class RequestCompactionNeeded(Exception):
         self.history_key = history_key
 
 
+class RequestOverBudgetTerminal(Exception):
+    """A latched same-history request is still over budget after the one compaction pass.
+
+    Issue #180 B: suppressing the duplicate escalation must never suppress the fit check. The
+    measured payload did not fit (window/reserve/margin, own wire, tools and overrides), so the
+    turn ends with an explicit terminal instead of sending an oversized request.
+    """
+
+    def __init__(self, decision: Any = None, history_key: tuple = (), wire: Any = None):
+        super().__init__("request still exceeds the model window after compaction")
+        self.decision = decision
+        self.history_key = history_key
+        self.wire = wire
+
+
 def build_request_payload(
     agent: Any, *, api_messages: Any, _moa_prepared_request: Any, tools_for_api: Any,
     system_message: Any, api_call_count: Any, api_request_id: Any, effective_task_id: Any,
@@ -226,14 +241,62 @@ def build_request_payload(
             and marker.active()
             and not is_in_place_fenced(marker.holder)
         )
-        if not peer_deferred:
-            _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
-        if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
+        decision = None
+        # Issue #180 D gateway topology: a live in-place attested holder (the detached hygiene
+        # worker, or an in-process prepared pass) with a request that no longer fits defers to the
+        # fit/wait path — never escalates a second compaction (checkpoint / summary) on top of it.
+        in_place_deferred = (
+            marker is not None
+            and marker.session_id == getattr(agent, "session_id", None)
+            and marker.active()
+            and is_in_place_fenced(marker.holder)
+        )
+        # Only a DETACHED gateway hygiene holder (published in the process-wide registry) takes
+        # precedence over the policy rescue: it compacts this same history synchronously and
+        # cannot be sped up by escalating a second pass. An in-process prepared holder keeps the
+        # #179 order (policy first, then deferral guard).
+        if in_place_deferred:
+            from agent.detached_compression import holder_has_detached_pass
+
+            in_place_deferred = holder_has_detached_pass(agent.session_id, marker.holder)
+        continuation_guard_early = bool(getattr(agent, "_continuation_fit_guard", False))
+        if in_place_deferred and not continuation_guard_early and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
+            raise RequestDeferred(agent.session_id)
+        if not peer_deferred and not in_place_deferred:
+            decision = _maybe_require_presend_compaction(agent, api_messages, api_kwargs)
+        # Issue #180 D: a compatible in-process prepared pass is a deferral guard too — a request
+        # that no longer fits while that pass runs is deferred (then waited on, bounded) instead of
+        # being sent over budget. The policy's "none / in_flight" answer must not bypass the fit check.
+        in_flight_guard = (
+            decision is not None and decision.action == "none" and decision.reason == "in_flight"
+        )
+        # After an automatic continuation the resumed request is the one that must prove it fits
+        # (issue #180 D/B): the guard survives the restart until one request actually fits and goes out.
+        continuation_guard = bool(getattr(agent, "_continuation_fit_guard", False))
+        if (_deferred_marker_active(agent) or in_flight_guard or continuation_guard) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
+            if continuation_guard:
+                # Issue #180 D review F6: a resumed request that still does not fit is a clear,
+                # non-retryable terminal (the same one the latch uses), never soft-defer "retry"
+                # copy for a request that cannot fit unchanged.
+                from agent.compaction_policy import history_key_for, payload_wire_estimate
+
+                wire = payload_wire_estimate(api_kwargs)
+                terminal_decision = (
+                    decision if decision is not None and decision.action == "sync"
+                    else _continuation_decision(agent, api_messages, api_kwargs)
+                )
+                raise RequestOverBudgetTerminal(
+                    terminal_decision, history_key_for(api_messages), wire,
+                )
             raise RequestDeferred(agent.session_id)
         from agent.compaction_status import emit_resumed_if_needed
 
         emit_resumed_if_needed(agent)
     from agent.prompt_cache_clock import record_attempt_sent
+    try:
+        agent._continuation_fit_guard = False  # this request fit and is the continuation/its retry
+    except Exception:
+        pass
     record_attempt_sent(agent, api_kwargs)
     return ApiRequestBuild(
         "fallthrough", api_messages, _moa_prepared_request, tools_for_api, api_kwargs,
@@ -291,18 +354,19 @@ def build_api_request(
     return built
 
 
-def _maybe_require_presend_compaction(agent: Any, api_messages: Any, api_kwargs: Any) -> None:
+def _maybe_require_presend_compaction(agent: Any, api_messages: Any, api_kwargs: Any) -> Any:
     """Final pre-send check on the REAL payload through the shared compaction policy.
 
     If the policy says ``sync`` (over budget, unknown budget, native disabled/rejected, forced),
     the request must not go out as-is: raise a one-shot :class:`RequestCompactionNeeded` so the
-    turn loop runs one forced preflight pass. ``background`` may kick a prepared pass when the
-    request still fits; ``native``/``none`` send untouched.
+    turn loop runs one forced preflight pass. ``background`` kicks a prepared pass when the
+    request still fits; ``native`` sends untouched. Returns the policy decision so the caller can
+    tell a compatible running pass (``none / in_flight``) from a genuinely below-threshold history.
     """
     if not getattr(agent, "compression_enabled", False):
-        return
+        return None
     if getattr(agent, "api_mode", None) == "codex_app_server":
-        return  # the app-server owns compaction on that route
+        return None  # the app-server owns compaction on that route
     from agent.compaction_policy import BACKGROUND, SYNC, background_available, decide_for_agent, payload_wire_estimate
 
     decision = decide_for_agent(agent, messages=api_messages, payload=api_kwargs)
@@ -313,26 +377,51 @@ def _maybe_require_presend_compaction(agent: Any, api_messages: Any, api_kwargs:
             maybe_prepare(
                 agent, api_messages, origin="pre_dispatch", estimate=payload_wire_estimate(api_kwargs),
             )
-        return
+        return decision
     if decision.action != SYNC:
-        return
+        return decision
     if decision.reason == "native_rejected":
         # A provider's rejection only makes the server-side branch unavailable; it needs a
         # local summary only once the request actually crosses the local trigger. A below-
         # threshold retry after rejecting context_management must go out unchanged.
         local_threshold = getattr(getattr(agent, "context_compressor", None), "threshold_tokens", 0) or 0
         if payload_wire_estimate(api_kwargs) < local_threshold:
-            return
+            return decision
     from agent.compaction_policy import history_key_for
 
     history_key = history_key_for(api_messages)
     if history_key and getattr(agent, "_compaction_escalated_key", None) == history_key:
-        logger.warning(
-            "Compaction policy still requires a synchronous summary for the same history "
-            "(%s); sending instead of escalating twice",
-            decision.reason,
+        # Issue #180 B: the one-shot latch suppresses the duplicate *work* (no second forced
+        # preflight pass), never the fit check. Measure THIS payload (own wire/tools/overrides,
+        # own reserve via the SAME resolver the policy used, margin; unknown is not zero): a
+        # fitting retry may go out, an over-budget one ends in an explicit terminal. When the
+        # reserve or window cannot be proven we cannot claim "still over budget" — keep the
+        # parent behaviour (send) with a warning instead of fabricating a terminal (issue #180 B
+        # review F2: unprovable_headroom with wire far below the window must still be sent).
+        from agent.compaction_policy import resolve_output_reserve
+
+        wire = payload_wire_estimate(api_kwargs)
+        reserve, reserve_source = resolve_output_reserve(agent, api_kwargs)
+        window = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+        known_window = isinstance(window, int) and not isinstance(window, bool) and window > 0
+        if reserve is None or not known_window or wire <= 0:
+            logger.warning(
+                "Compaction policy already escalated for this history (%s); reserve=%s(%s) window=%s "
+                "wire~%s — cannot prove over budget, sending as before",
+                decision.reason, reserve, reserve_source, window, f"{wire:,}",
+            )
+            return decision
+        if deferred_request_fits(agent, api_kwargs, wire):
+            logger.info(
+                "Compaction policy already escalated for this history (%s); request fits (~%s tokens) — sending",
+                decision.reason, f"{wire:,}",
+            )
+            return decision
+        logger.error(
+            "Compaction policy still over budget for the same history (%s) — wire ~%s reserve %s window %s; refusing the send",
+            decision.reason, f"{wire:,}", reserve, window,
         )
-        return
+        raise RequestOverBudgetTerminal(decision, history_key, wire)
     try:
         agent._compaction_escalated_key = history_key
     except Exception:
@@ -355,6 +444,19 @@ def begin_forced_preflight(agent: Any, state: Any, exc: RequestCompactionNeeded)
     )
 
 
+def _continuation_decision(agent: Any, api_messages: Any, api_kwargs: Any) -> Any:
+    """Policy decision for a terminal refusal when the pre-send check produced none (or none)."""
+    try:
+        from agent.compaction_policy import CompactionDecision, decide_for_agent
+
+        decision = decide_for_agent(agent, messages=api_messages, payload=api_kwargs)
+        if decision.action == "sync":
+            return decision
+        return CompactionDecision("sync", "over_budget")
+    except Exception:
+        return None
+
+
 def _deferred_marker_active(agent: Any) -> bool:
     """This session's deferral, and only while the compression that justified it still runs
     (or this retry cycle still owes its prepared-deferral wire fit check)."""
@@ -372,26 +474,36 @@ _INPUT_KEYS = ("messages", "input", "instructions", "system", "tools", "toolConf
 
 def _output_reserve(agent: Any, payload: dict[str, Any]) -> int:
     """Output tokens the provider sets aside for this request; 0 on an uncapped route."""
+    extract = getattr(agent, "_requested_output_cap_from_api_kwargs", None)
+    if not callable(extract):
+        return 0
     overrides = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
-    caps = (agent._requested_output_cap_from_api_kwargs(part) for part in (sent_body(payload), overrides))
+    caps = (extract(part) for part in (sent_body(payload), overrides))
     return max((cap for cap in caps if cap is not None), default=0)
 
 
 def deferred_request_fits(agent: Any, payload: Any, pressure: int) -> bool:
     """Whether the request as sent fits the window: ``extra_body`` (where ``request_overrides``
     land) replaces same-named top-level keys on the wire, including ``messages``/``tools`` and the
-    output cap. ``pressure`` is a floor under the wire estimate. Only this payload's own cap is
-    reserved; an uncapped route reserves nothing, never a reservation recorded for an earlier route."""
+    output cap. ``pressure`` is a floor under the wire estimate.
+
+    The reserve comes from the SAME resolver the compaction policy uses
+    (:func:`agent.compaction_policy.resolve_output_reserve`), so this fit check and the
+    policy's decision cannot disagree. ``None`` (unknown) is never zero and never a proof of
+    fit (issue #180 A/B review F2).
+    """
     from agent.chat_completion_helpers import estimate_request_context_tokens
+    from agent.compaction_policy import resolve_output_reserve
     from agent.conversation_compression_deadline import request_exceeds_model_window
 
     if not isinstance(payload, dict) or type(pressure) is not int or pressure < 0:
         return False
     body = sent_body(payload)
     wire = estimate_request_context_tokens([body[key] for key in _INPUT_KEYS if key in body])
-    return wire > 0 and request_exceeds_model_window(
-        agent, max(pressure, wire) + _output_reserve(agent, payload)
-    ) is False
+    reserve, _source = resolve_output_reserve(agent, payload)
+    if not (isinstance(reserve, int) and not isinstance(reserve, bool) and reserve > 0):
+        return False  # unknown reserve is not zero
+    return wire > 0 and request_exceeds_model_window(agent, max(pressure, wire) + reserve) is False
 
 
 def refund_unsent_api_attempt(agent: Any, state: Any) -> None:
@@ -415,9 +527,55 @@ def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> di
     from hermes_cli.middleware import RequestBlocked, SdkMiddlewareError
 
     if isinstance(exc, RequestDeferred):
+        # Issue #180 D: a compatible in-process prepared pass that releases within the bounded
+        # deadline lets the accepted turn continue the unsent step automatically (one forced
+        # preflight splices the summary, then the same attempt is rebuilt and sent once). No new
+        # input, no tool re-run. Anything else settles with an explicit terminal.
+        from agent.deferred_continuation import arm_continuation, wait_for_compatible_prepared_pass
+
+        outcome = wait_for_compatible_prepared_pass(agent, state.messages)
+        already_armed = bool(getattr(agent, "_continuation_armed_this_turn", False))
+        if outcome.get("ready") and not already_armed:
+            if outcome.get("detached"):
+                # Issue #180 D gateway topology: the detached hygiene pass committed the compacted
+                # transcript. Reload it (no new input, accepted row kept once) and resume the
+                # unsent step; no second summary pass is forced.
+                from agent.deferred_continuation import apply_detached_continuation
+
+                if not apply_detached_continuation(agent, state, outcome):
+                    outcome["reason"] = "detached_reload_failed"
+                    outcome["ready"] = False
+                else:
+                    refund_unsent_api_attempt(agent, state)
+                    arm_continuation(agent, state, detached=True)
+                    return None
+            else:
+                refund_unsent_api_attempt(agent, state)
+                arm_continuation(agent, state)
+                return None
+        if outcome.get("ready"):
+            # Issue #180 D review nit: one continuation arm per turn. A second ready->arm would
+            # loop without a new decision, so settle the explicit terminal instead. The terminal
+            # refunds the unsent attempt itself (review r2 L1: refund exactly once).
+            from agent.conversation_loop import _over_budget_terminal_result
+
+            try:
+                agent._continuation_fit_guard = False
+            except Exception:
+                pass
+            return _over_budget_terminal_result(
+                agent, state, RequestOverBudgetTerminal(None, (), outcome.get("wire")),
+            )
         refund_unsent_api_attempt(agent, state)
+        try:
+            agent._continuation_fit_guard = False
+        except Exception:
+            pass
         agent._persist_session(state.messages, state.conversation_history)
-        return _compression_deferred_result(agent, state.messages, state.api_call_count)
+        return _compression_deferred_result(
+            agent, state.messages, state.api_call_count, reason=outcome.get("reason") or "lock",
+            continuation=outcome,
+        )
     if isinstance(exc, SdkMiddlewareError):
         state.failed = True
 

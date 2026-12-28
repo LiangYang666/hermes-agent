@@ -4779,6 +4779,7 @@ Write only the summary body. Do not include any preamble or prefix."""
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
         force: bool = False, memory_context: str = "", bypass_cooldown: bool = False, fresh_summary: bool = False,
+        prefer_prepared: bool = False,
     ) -> list[dict[str, Any]]:
         """Summarize the middle turns: prune tool-result bodies (tool-call args untouched), protect head and a
         token-budget tail from the pruned copy, summarize, then clean orphaned tool pairs. ``force`` clears the failure cooldown and bypasses
@@ -4833,7 +4834,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             )
             return canonical_messages
         prepared = self._take_prepared_summary(
-            messages, compress_start, fresh=bool(fresh_summary or focus_topic or bypass_cooldown),
+            messages, compress_start,
+            fresh=bool(fresh_summary or focus_topic or (bypass_cooldown and not prefer_prepared)),
             provider_context=bool(memory_context.strip()),
         )
         compress_end = prepared.compress_end if prepared is not None else compress_end

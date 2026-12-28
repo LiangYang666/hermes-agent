@@ -596,14 +596,19 @@ def write_pruned_original(content: str, session_id: str, tool_name: str, tool_ca
 # back. A result whose write fails keeps its full body; the files share the spillover sweeper above.
 
 ARCHIVE_POINTER_SEP = " — full result: "
-_ARCHIVE_POINTER_RE = re.compile(r" — full result: \S*cache/pruned/[A-Za-z0-9_.-]+")
+# Only the generated pointer terminates a stub (optionally followed by the Skill Safety Rule
+# suffix); a normal body that merely mentions the pointer text mid-content is not a stub (r2 L5).
+_ARCHIVE_POINTER_RE = re.compile(
+    r" — full result: \S*cache/pruned/[A-Za-z0-9_.-]+(?:\n\n## Skill Safety Rule\n.*)?\Z", re.DOTALL,
+)
 _ARCHIVE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")  # the names the writer makes and the sweeper finds
 
 
 def has_archive_pointer(content: str) -> bool:
     """True for a prune stub that names its archived original: already shortened, never re-summarized
-    (the pointer is the only way back to the body)."""
-    return len(content) < 2_000 and ARCHIVE_POINTER_SEP in content and _ARCHIVE_POINTER_RE.search(content) is not None
+    (the pointer is the only way back to the body). Structural, any offset/size: an adopted bounded
+    tool result can carry the pointer past 2,000 chars (issue #180 A review F7)."""
+    return isinstance(content, str) and _ARCHIVE_POINTER_RE.search(content) is not None
 
 
 def _with_pointer(content: Any, display_path: str) -> Any:

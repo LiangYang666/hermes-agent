@@ -1682,12 +1682,14 @@ def _compression_lock_holder(agent: Any) -> str:
 def _supported_compression_kwargs(
     compress_fn: Any, *, current_tokens: Optional[int], focus_topic: Optional[str], force: bool,
     memory_context: str, bypass_cooldown: bool = False, fresh_summary: bool = False,
+    prefer_prepared: bool = False,
 ) -> dict:
     """Return only compression kwargs accepted by an engine callable.
     Inspecting first keeps older plugin signatures compatible without catching ``TypeError`` and running a
     stateful compressor twice."""
     candidates = {"current_tokens": current_tokens, "focus_topic": focus_topic, "force": force}
-    optional = {"bypass_cooldown": bypass_cooldown, "fresh_summary": fresh_summary, "memory_context": memory_context}
+    optional = {"bypass_cooldown": bypass_cooldown, "fresh_summary": fresh_summary, "memory_context": memory_context,
+                "prefer_prepared": prefer_prepared}
     candidates.update({name: value for name, value in optional.items() if value})  # sent only when set
     try:
         parameters = inspect.signature(compress_fn).parameters
@@ -2868,13 +2870,13 @@ def _pre_compress_memory_context(agent: Any, messages: list, checkpoint_required
 
 def _resolve_compress_call(
     agent: Any, *, approx_tokens: Optional[int], focus_topic: Optional[str], force: bool, memory_context: str,
-    bypass_cooldown: bool, fresh_summary: bool = False,
+    bypass_cooldown: bool, fresh_summary: bool = False, prefer_prepared: bool = False,
 ) -> tuple[Callable[..., Any], dict[str, Any]]:
     """Bind ``compress()`` and only the kwargs its signature accepts."""
     compress_fn = agent.context_compressor.compress
     compress_kwargs = _supported_compression_kwargs(
         compress_fn, current_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,
-        bypass_cooldown=bypass_cooldown, fresh_summary=fresh_summary,
+        bypass_cooldown=bypass_cooldown, fresh_summary=fresh_summary, prefer_prepared=prefer_prepared,
     )
     if memory_context.strip() and "memory_context" not in compress_kwargs:
         engine_name = getattr(agent.context_compressor, "name", type(agent.context_compressor).__name__)
@@ -3715,6 +3717,7 @@ def _run_summary_phase(
     approx_tokens: Optional[int], focus_topic: Optional[str], force: bool, bypass_cooldown: bool,
     commit_fence: Optional[CompressionCommitFence], hard_cancel_event: Any, system_message: str,
     attempt: _Attempt, lifecycle: CompactionLifecycle, fresh_summary: bool = False, verbatim_tail: Optional[list] = None,
+    prefer_prepared: bool = False,
 ) -> _SummaryPhase:
     """Adopt a grown durable parent, gather memory context and run the summarizer.
     A hard cancel restores the compressor snapshot + live list, records a stall backoff while the lease is
@@ -3744,7 +3747,7 @@ def _run_summary_phase(
         memory_context = _pre_compress_memory_context(agent, messages, checkpoint_required)
         compress_fn, compress_kwargs = _resolve_compress_call(
             agent, approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, memory_context=memory_context,
-            bypass_cooldown=bypass_cooldown, fresh_summary=fresh_summary,
+            bypass_cooldown=bypass_cooldown, fresh_summary=fresh_summary, prefer_prepared=prefer_prepared,
         )
         messages_before_compression = copy.deepcopy(messages)
         _activity_heartbeat = _CompressionActivityHeartbeat(
@@ -3951,7 +3954,8 @@ def _announce_compression_start(
 def compress_context(
     agent: Any, messages: list, system_message: str, *, approx_tokens: Optional[int] = None,
     task_id: str = "default", focus_topic: Optional[str] = None, force: bool = False,
-    bypass_cooldown: bool = False, defer_context_engine_notification: bool = False,
+    bypass_cooldown: bool = False, prefer_prepared: bool = False,
+    defer_context_engine_notification: bool = False,
     commit_fence: Optional[CompressionCommitFence] = None, verbatim_tail: Optional[list] = None,
     trigger: Optional[str] = None, snapshot_is_current: Optional[Callable[[], bool]] = None,
     overflow_reason: Optional[str] = None,
@@ -4122,6 +4126,7 @@ def compress_context(
         approx_tokens=approx_tokens, focus_topic=focus_topic, force=force, bypass_cooldown=bypass_cooldown,
         commit_fence=commit_fence, hard_cancel_event=_hard_cancel_event, system_message=system_message, attempt=attempt,
         lifecycle=lifecycle, verbatim_tail=verbatim_tail, fresh_summary=bool(verbatim_tail),  # ``here N`` picked its boundary: write its summary, splice no prepared one
+        prefer_prepared=prefer_prepared,
     )
     if phase.abort_prompt is not None:
         return phase.messages, phase.abort_prompt

@@ -47,8 +47,8 @@ from agent.turn_scripted_prelude import Prelude, play_prelude
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import (
-    RequestCompactionNeeded, RequestDeferred, begin_forced_preflight, build_api_request,
-    handle_refused_api_attempt,
+    RequestCompactionNeeded, RequestDeferred, RequestOverBudgetTerminal, begin_forced_preflight,
+    build_api_request, handle_refused_api_attempt,
 )
 from agent.turn_failure_copy import failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
@@ -1163,11 +1163,21 @@ def _partial_turn_result(
     }
 
 
-def _compression_deferred_result(agent, messages: list[dict], api_call_count: int, reason: str = "lock") -> dict[str, Any]:
+def _compression_deferred_result(
+    agent, messages: list[dict], api_call_count: int, reason: str = "lock",
+    continuation: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """Soft turn result for a transiently-deferred compression. Both reasons must end as
     ``compression_deferred``, never ``compression_exhausted`` — the gateway wipes the
-    session on exhaustion (#9893/#35809). ``failed`` stays False; the turn persists."""
+    session on exhaustion (#9893/#35809). ``failed`` stays False; the turn persists.
+
+    Issue #180 D: the terminal result explicitly states that automatic continuation did NOT
+    happen (``automatic_continuation=False``), why (``continuation_reason``), whether a worker
+    was started and how long the bounded wait lasted, what input is retained, and what the user
+    must do next — a deferral never promises unattended processing.
+    """
     session = agent.session_id or "none"
+    next_action = "compress_or_retry"
     if reason == "transient_block":
         block = getattr(agent, "_compression_blocked_transient", None)
         logger.info(
@@ -1177,6 +1187,40 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
         _final = (
             "Context compression is temporarily paused after a recent failed attempt. Your message was "
             "saved and this turn did not run; retry in a moment or run /compress to force it now."
+        )
+    elif reason == "wait_timeout":
+        logger.info(
+            "turn deferred: compatible prepared compaction did not finish within the wait deadline (session=%s)",
+            session,
+        )
+        _final = (
+            "The running context compaction did not finish in time, so this turn stopped before its next "
+            "model call. Your message was saved; retry once the compaction finishes or run /compress to force it now."
+        )
+    elif reason in ("cancelled", "host_cancelled"):
+        next_action = "resend"
+        logger.info("turn deferred: compatible prepared compaction was cancelled (session=%s reason=%s)", session, reason)
+        _final = (
+            "Context compaction was cancelled, so this turn will not continue automatically. Your message "
+            "was saved; send it again when you are ready."
+        )
+    elif reason in ("pass_failed", "detached_reload_failed"):
+        logger.info(
+            "turn deferred: compatible compaction did not leave a usable transcript (session=%s reason=%s)",
+            session, reason,
+        )
+        _final = (
+            "Context compaction did not finish with a usable transcript, so this turn stopped before its "
+            "next model call. Your message was saved; retry or run /compress to continue."
+        )
+    elif reason in ("no_compatible_pass", "not_compatible", "stale", "no_prepared_state"):
+        logger.info(
+            "turn deferred: request does not fit and no compatible prepared compaction can splice (session=%s reason=%s)",
+            session, reason,
+        )
+        _final = (
+            "This request does not fit the context window and no compatible prepared compaction is available "
+            "to continue it. Your message was saved; retry or run /compress to continue."
         )
     else:
         holder = getattr(agent, "_compression_skipped_due_to_lock", None)
@@ -1206,14 +1250,57 @@ def _compression_deferred_result(agent, messages: list[dict], api_call_count: in
         run.cancelled(retained="new_input", retryable=True)
     except Exception:
         pass
+    continuation = continuation if isinstance(continuation, dict) else {}
     result = _partial_turn_result(
         _final, messages, api_call_count,
         failed=False, compression_deferred=True, session_id=agent.session_id,
         retained="new_input", accepted_input=True, retryable=True,
+        automatic_continuation=False,
+        continuation_reason=str(reason),
+        continuation_worker_started=bool(continuation.get("worker_started", False)),
+        continuation_waited_ms=int(continuation.get("waited_ms") or 0),
+        next_user_action=next_action,
     )
     # A soft deferral is not a failure: keep the sentence in ``final_response`` and do not
     # carry an ``error`` that settlement would classify as a failed turn.
     result.pop("error", None)
+    return result
+
+
+def _over_budget_terminal_result(agent, state, exc: Any) -> dict[str, Any]:
+    """Issue #180 B: explicit terminal when a latched same-history request is still over budget.
+
+    The one forced compaction pass already ran or the same history cannot escalate again; the
+    measured payload does not fit this route/window, so it is withheld. Nothing was sent, the new
+    input stays saved, automatic continuation is not possible, and the user must act (/compress
+    or /new).
+    """
+    from agent.turn_api_request import refund_unsent_api_attempt
+
+    refund_unsent_api_attempt(agent, state)
+    try:
+        agent._continuation_fit_guard = False
+    except Exception:
+        pass
+    agent._persist_session(state.messages, state.conversation_history)
+    wire = getattr(exc, "wire", None)
+    reason = getattr(getattr(exc, "decision", None), "reason", None) or "over_budget"
+    logger.error(
+        "%sRequest withheld: still over the model window after the one compaction pass (%s, wire ~%s) (session=%s)",
+        agent.log_prefix, reason, f"{wire:,}" if isinstance(wire, int) else "unknown", agent.session_id or "none",
+    )
+    _final = (
+        "This request is still over the model's context window after compaction, so it was not sent. "
+        "Your message was saved; run /compress or start a fresh session (/new) to continue — retrying it unchanged will not fit."
+    )
+    result = _partial_turn_result(
+        _final, state.messages, state.api_call_count, failed=True, compression_exhausted=True,
+        turn_exit_reason="context_compression_exhausted", failure_reason="context_overflow",
+        failure_retryable=False, retained="new_input", accepted_input=True,
+        automatic_continuation=False, next_user_action="compress_or_new",
+    )
+    if isinstance(wire, int):
+        result["request_wire_estimate"] = wire
     return result
 
 
@@ -1611,6 +1698,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
                 return None
         except (RequestBlocked, SdkMiddlewareError, RequestDeferred) as refusal:
             return handle_refused_api_attempt(agent, s, refusal)
+        except RequestOverBudgetTerminal as terminal:
+            return _over_budget_terminal_result(agent, s, terminal)
         except RequestCompactionNeeded as escalation:
             # Leave this retry loop so the outer loop consumes the restart flag and runs a
             # preflight pass with the forced escalation before building the request again.
@@ -1702,6 +1791,11 @@ def _run_conversation_turn(
     # in-place boundary would make a later uncompressed result look compacted.
     agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
     agent._last_compression_attempt_in_place = None
+    # Turn-scoped continuation flags (issue #180 D review F6): an armed guard or forced preflight
+    # must never leak onto the next turn when this one ends by interrupt, timeout or exception.
+    agent._continuation_fit_guard = False
+    agent._force_preflight_compaction = False
+    agent._continuation_armed_this_turn = False
     # A compaction that completed in an earlier turn is not this turn's resume: drop its tracker
     # so its id / elapsed time / `resumed` edge cannot leak into the new prompt (issue #179 §4.5).
     from agent.compaction_status import clear_for_turn
