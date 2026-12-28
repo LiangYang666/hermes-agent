@@ -213,18 +213,25 @@ _TOOL_RESULT_LIMITS = (4000, 1000, 400, 120)
 # ``limit // 2``, so a fixed head window missed rows bounded at the adopted 4000/1000 limits
 # (issue #180 A review F7). Rows already bounded are never bounded again.
 _OMITTED_MARKER_RE = re.compile(
-    r"\[\.\.\. tool result omitted \d+ chars to keep the compaction request within the "
+    r"(?:^|\n)\[\.\.\. tool result omitted \d+ chars to keep the compaction request within the "
     r"context window; the full output stays recoverable"
+    r"(?:\n\[\.\.\. read the archived full output with read_file: [^\n]+ \.\.\.\]\n)? \.\.\.\]\n"
 )
 
 
 def is_bounded_tool_result(content: Any) -> bool:
-    """True when *content* is already a bounded tool-result representation (never re-elide it)."""
+    """True when *content* is already a bounded tool-result representation (never re-elide it).
+
+    Only the generated form counts: an anchored marker line (optionally carrying the archive
+    pointer line between its text and its closing ``...]``) ending in a newline. A tool result
+    that merely quotes the marker text inline is ordinary content (review r2 L5).
+    """
     return isinstance(content, str) and _OMITTED_MARKER_RE.search(content) is not None
 
 
 def bound_tool_results(
     messages: list[dict[str, Any]], limit: int, *, session_id: Optional[str] = None, archive: bool = False,
+    archives: Optional[list[str]] = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """A bounded representation of oversized tool results for a checkpoint request / adoption.
 
@@ -263,6 +270,8 @@ def bound_tool_results(
                 if archived is None:
                     out.append(message)  # no recoverable copy: keep the original whole
                     continue
+                if archives is not None:
+                    archives.append(archived[0])
                 stub = archived[1]
                 pointer = f"\n[... read the archived full output with read_file: {stub} ...]\n"
             marker = (
@@ -333,23 +342,20 @@ def _build_compacted_messages(
     return compacted
 
 
-def _discard_archived_trial(rows: list[dict[str, Any]]) -> None:
-    """Remove archive files written for a bounded candidate that was not adopted (orphan tip)."""
-    try:
-        from hermes_constants import get_hermes_home
+def _discard_archived_trial(paths: Optional[list[str]] = None) -> None:
+    """Unlink exactly the archive files a non-adopted bounded trial wrote (never anything else).
 
-        base = get_hermes_home() / "cache/pruned"
-        for row in rows or []:
-            content = row.get("content") if isinstance(row, dict) else None
-            if not isinstance(content, str):
-                continue
-            for name in re.findall(r"cache/pruned/([A-Za-z0-9_.-]+)", content):
-                try:
-                    (base / name).unlink()
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    Archive paths come from ``bound_tool_results(..., archives=...)`` — the files this trial
+    itself wrote — so a transcript row that merely references another session's archive can
+    never lose its live file (review r2 B2).
+    """
+    for path in list(paths or ()):
+        try:
+            from pathlib import Path
+
+            Path(path).unlink()
+        except Exception:
+            pass
 
 
 def try_native_manual_compaction(
@@ -397,6 +403,13 @@ def try_native_manual_compaction(
     guard: Optional[_CodexStreamGuard] = None
     done = threading.Event()
     watcher: Optional[threading.Thread] = None
+    adopted_archives: list[str] = []
+
+    def _discard_trial_archives() -> None:
+        if adopted_archives:
+            _discard_archived_trial(adopted_archives)
+            adopted_archives.clear()
+
     try:
         route = _resolve_native_manual_route(
             agent, force=force, focus_topic=focus_topic, automatic=automatic,
@@ -472,6 +485,7 @@ def try_native_manual_compaction(
                 trimmed_total = elided_total = 0
                 session_id = str(getattr(agent, "session_id", None) or "session")
                 for limit in _TOOL_RESULT_LIMITS:
+                    trial_archives: list[str] = []
                     trial, trial_n, trial_elided = bound_tool_results(messages, limit)
                     if not trial_n:
                         break
@@ -487,10 +501,15 @@ def try_native_manual_compaction(
                     # = read_file back path), then re-prove fit with the archived body. Without an
                     # archive backend (hosted scope, Docker isolation, plugin, disk full) nothing is
                     # adopted — the original stays whole and this request falls back safely.
-                    adopted, archived_n, archived_elided = bound_tool_results(
-                        messages, limit, session_id=session_id, archive=True,
-                    )
+                    try:
+                        adopted, archived_n, archived_elided = bound_tool_results(
+                            messages, limit, session_id=session_id, archive=True, archives=trial_archives,
+                        )
+                    except BaseException:
+                        _discard_archived_trial(trial_archives)
+                        raise
                     if archived_n == 0 or archived_n != trial_n:
+                        _discard_archived_trial(trial_archives)
                         fit_info = {**trial_info, "reason": "archive_unavailable"}
                         fits = False
                         continue
@@ -501,11 +520,12 @@ def try_native_manual_compaction(
                     archived_candidate = _build_payload(archived_api)
                     fits, fit_info = _checkpoint_fit(agent, archived_candidate)
                     if not fits:
-                        _discard_archived_trial(adopted)
+                        _discard_archived_trial(trial_archives)
                         continue
                     resp_kwargs = archived_candidate
                     trimmed_total, elided_total = archived_n, archived_elided
                     adopted_bounded = adopted
+                    adopted_archives[:] = trial_archives
                     decision.update({k: v for k, v in fit_info.items() if k != "reason"})
                     break
                 decision["trimmed_tool_results"] = trimmed_total
@@ -581,6 +601,7 @@ def try_native_manual_compaction(
             )
             if automatic:
                 decision["commit_outcome"] = "not_committed"
+            _discard_trial_archives()
             _note("timeout" if (guard is not None and guard.timed_out.is_set()) else "empty_checkpoint")
             return None
         compaction_items = _extract_compaction_items(
@@ -592,13 +613,13 @@ def try_native_manual_compaction(
             )
             if automatic:
                 decision["commit_outcome"] = "not_committed"
+            _discard_trial_archives()
             _note("empty_checkpoint")
             return None
         if automatic and _route_identity(agent) != route_key:
             logger.info("Native checkpoint discarded: route/model changed while the request was in flight")
             decision["commit_outcome"] = "discarded_route_changed"
-            if adopted_bounded is not None:
-                _discard_archived_trial(adopted_bounded)
+            _discard_trial_archives()
             _note("route_changed")
             return None
 
@@ -632,8 +653,10 @@ def try_native_manual_compaction(
         _note(None, ok=True)
         return compacted
     except AuxiliaryExplicitCancellation:
+        _discard_trial_archives()
         raise
     except Exception as exc:
+        _discard_trial_archives()
         if guard is not None and guard.cancel_requested():
             raise AuxiliaryExplicitCancellation() from exc
         # A real timeout is typed or the stream guard's own timeout event; never a provider error
@@ -696,6 +719,15 @@ def wrap_compress_with_native_manual(
         )
         if compacted is not None:
             return compacted
+        if outcome.get("reason") == "already_checkpointed":
+            # Review r2 L4: the unchanged history already carries the committed native checkpoint.
+            # Reuse it unchanged — sending a second compaction_trigger would duplicate it and a
+            # blocking local text summary would replace it for the same input.
+            logger.info(
+                "Native checkpoint already attached for this unchanged history; reusing it (session=%s)",
+                getattr(agent, "session_id", None),
+            )
+            return list(msgs)
         if automatic or getattr(agent, "_last_compression_method", None) == "native_checkpoint":
             from agent.compaction_status import current
 

@@ -874,3 +874,496 @@ def test_issue_180_d_continuation_preflight_never_sends_second_checkpoint_for_sa
     assert second is None
     assert len(captured) == 1, "identical history must not send a second compaction_trigger"
     assert (agent._last_native_checkpoint_decision or {}).get("reason") == "already_checkpointed"
+
+
+# --------------------------------------------------------------------------- review r2 (B1/B2/lows)
+
+def _checkpoint_estimate(agent, msgs, system: str = "System prompt") -> int:
+    """The same wire estimate ``_checkpoint_fit`` computes for a candidate message list."""
+    from agent.native_manual_compaction import _request_estimate, _resolve_native_manual_route
+
+    route = _resolve_native_manual_route(agent, force=False, focus_topic=None, automatic=True)
+    assert route is not None
+    is_codex_backend, is_xai_responses, _endpoint, context_management = route
+    built = agent._get_transport().build_kwargs(
+        model=agent.model,
+        messages=[{"role": "system", "content": system}] + list(msgs),
+        tools=getattr(agent, "tools", None),
+        reasoning_config={"enabled": True, "effort": "low"},
+        session_id=getattr(agent, "session_id", None),
+        cache_scope_id=None, base_url=getattr(agent, "base_url", None), timeout=30.0,
+        provider=getattr(agent, "provider", None),
+        is_codex_backend=is_codex_backend, is_xai_responses=is_xai_responses,
+        replay_encrypted_reasoning=True, context_management=context_management,
+    )
+    built.pop("context_management", None)
+    built["input"] = list(built.get("input") or []) + [{"type": "compaction_trigger"}]
+    estimate = _request_estimate(built)
+    assert isinstance(estimate, int)
+    return estimate
+
+
+def _trial_messages(victim_name: str = "other_session_keep.txt"):
+    """Messages with a short tool row quoting a pre-existing archive and one oversized tool row."""
+    body = "HEAD " + ("x" * 100_000) + " TAIL"
+    return [
+        {"role": "user", "content": "Start the work."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_old", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_old", "tool_name": "read_file",
+         "content": f"log line mentions ~/.hermes/cache/pruned/{victim_name} for later read"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "tool_name": "read_file", "content": body},
+        {"role": "user", "content": "Continue."},
+    ]
+
+
+def _seed_victim_archive(home: Path, name: str = "other_session_keep.txt") -> Path:
+    victim = home / "cache/pruned" / name
+    victim.parent.mkdir(parents=True, exist_ok=True)
+    victim.write_text("other session's live archive", encoding="utf-8")
+    return victim
+
+
+def _pruned_files(home: Path) -> set[str]:
+    folder = home / "cache/pruned"
+    return {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+
+
+def test_issue_180_r2_b2_re_fit_failure_cleans_only_trial_archives(monkeypatch, tmp_path):
+    """B2/L3: a failed archived re-fit cleans the archives THIS trial wrote (nothing else)."""
+    from agent.native_manual_compaction import bound_tool_results, try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    victim = _seed_victim_archive(tmp_path)
+    messages = _trial_messages()
+    import tools.results as results_mod
+
+    real_write = results_mod.write_pruned_original
+    writes = []
+
+    def _recording_write(*args, **kwargs):
+        writes.append(args)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(results_mod, "write_pruned_original", _recording_write)
+
+    # Window tuned to the bounded trial estimate: the unarchived trial fits exactly, the archived
+    # candidate (which adds the pointer lines) does not, so adoption fails re-fit (:504).
+    agent = _checkpoint_agent(responses_create=lambda **kw: None, window=272_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    trial, trial_n, _elided = bound_tool_results(messages, 120)
+    assert trial_n == 1
+    trial_estimate = _checkpoint_estimate(agent, trial)
+    agent.context_compressor.context_length = trial_estimate + 16_000 + MARGIN
+    out = try_native_manual_compaction(
+        agent, messages, system_message="System prompt", force=False, focus_topic=None, automatic=True,
+    )
+    assert out is None
+    assert writes, "the trial must have written its archive before the failed re-fit"
+    decision = agent._last_native_checkpoint_decision or {}
+    assert decision.get("bounded_adopted") is not True
+    assert decision.get("reason") == "too_large"
+    assert victim.is_file(), "a pre-existing archive quoted by a transcript row must survive"
+    assert _pruned_files(tmp_path) == {victim.name}, "trial-written archives must be cleaned up"
+
+
+def test_issue_180_r2_b2_route_change_cleans_only_trial_archives(monkeypatch, tmp_path):
+    """B2: a route change while the archived candidate is in flight discards only its archives."""
+    from agent.native_manual_compaction import try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    victim = _seed_victim_archive(tmp_path)
+    messages = _trial_messages()
+    created = []
+
+    def fake_create(**kwargs):
+        created.append(kwargs)
+        agent.model = "route-changed-model"
+        return SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(type="compaction", id="cmp_180", encrypted_content="enc_180")],
+        )
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=30_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    outcome = {}
+    out = try_native_manual_compaction(
+        agent, messages, system_message="System prompt", force=False, focus_topic=None,
+        automatic=True, outcome=outcome,
+    )
+    assert out is None and len(created) == 1
+    decision = agent._last_native_checkpoint_decision or {}
+    assert decision.get("bounded_adopted") is True
+    assert outcome.get("reason") == "route_changed"
+    assert victim.is_file(), "a pre-existing archive quoted by a transcript row must survive"
+    assert _pruned_files(tmp_path) == {victim.name}, "trial-written archives must be cleaned up"
+
+
+# --------------------------------------------------------------------------- r2 L1 single refund
+
+def test_issue_180_r2_l1_refund_happens_once_per_unsent_attempt(monkeypatch):
+    """L1: every deferred/terminal branch refunds the unsent attempt exactly once."""
+    from agent import turn_api_request as tar
+    from agent.turn_api_request import RequestDeferred, handle_refused_api_attempt
+
+    class _Budget:
+        def __init__(self):
+            self.refunds = 0
+
+        def refund(self):
+            self.refunds += 1
+
+    refunds = []
+    real_refund = tar.refund_unsent_api_attempt
+
+    def _counting(agent, state):
+        refunds.append(state.api_call_count)
+        return real_refund(agent, state)
+
+    monkeypatch.setattr(tar, "refund_unsent_api_attempt", _counting)
+
+    def _state():
+        return SimpleNamespace(
+            messages=[{"role": "user", "content": "hello"}], conversation_history=[],
+            api_call_count=3, retry_count=0, _iteration_budget_charged=True,
+            current_turn_user_idx=0, _retry=None,
+        )
+
+    def _agent(budget):
+        return SimpleNamespace(
+            session_id="sess-r2-l1", log_prefix="", _flush_status_buffer=lambda: None,
+            _persist_session=lambda *a, **k: None, iteration_budget=budget,
+            _continuation_fit_guard=False, _continuation_armed_this_turn=False,
+            context_compressor=SimpleNamespace(prepared_compaction=None, context_length=100_000),
+            compression_enabled=True,
+        )
+
+    # ready (in-process) -> arms continuation, one refund
+    import agent.deferred_continuation as dc
+
+    monkeypatch.setattr(
+        dc, "wait_for_compatible_prepared_pass",
+        lambda agent, messages: {"ready": True, "reason": "ready", "worker_started": True},
+    )
+    budget, state = _Budget(), _state()
+    assert handle_refused_api_attempt(_agent(budget), state, RequestDeferred("x")) is None
+    assert len(refunds) == 1 and state.api_call_count == 2 and budget.refunds == 1
+
+    # ready but already armed -> explicit terminal, still one refund (the terminal refunds)
+    refunds.clear()
+    budget, state = _Budget(), _state()
+    agent = _agent(budget)
+    agent._continuation_armed_this_turn = True
+    result = handle_refused_api_attempt(agent, state, RequestDeferred("x"))
+    assert result["compression_exhausted"] is True
+    assert len(refunds) == 1, f"refunded {len(refunds)} times on a single unsent attempt"
+    assert state.api_call_count == 2 and budget.refunds == 1
+
+    # detached ready but transcript reload fails -> soft deferred result, one refund
+    refunds.clear()
+    budget, state = _Budget(), _state()
+    monkeypatch.setattr(
+        dc, "wait_for_compatible_prepared_pass",
+        lambda agent, messages: {"ready": True, "reason": "ready_detached", "detached": True,
+                                 "worker_started": True},
+    )
+    monkeypatch.setattr(dc, "apply_detached_continuation", lambda agent, state, outcome: False)
+    result = handle_refused_api_attempt(_agent(budget), state, RequestDeferred("x"))
+    assert result["compression_deferred"] is True
+    assert result["continuation_reason"] == "detached_reload_failed"
+    assert len(refunds) == 1, f"refunded {len(refunds)} times on a single unsent attempt"
+    assert state.api_call_count == 2 and budget.refunds == 1
+
+
+# --------------------------------------------------------------------------- r2 L2 detached fence race
+
+def test_issue_180_r2_l2_withdrawn_fence_before_done_callback_still_continues(monkeypatch):
+    """L2: the worker withdraws its lease before the future's done callback records the commit;
+    a waiter that observes that ordering must still see the committed pass, not 'cancelled'."""
+    from agent import deferred_continuation as dc
+    from agent.compression_lock_attestation import attest_in_place_fenced, lease_bound, withdraw
+    from agent.detached_compression import (
+        clear_detached_passes_for_tests, register_detached_compression_pass,
+    )
+
+    clear_detached_passes_for_tests()
+    holder = "r2-l2-holder"
+    attest_in_place_fenced(holder, lease_bound(60.0))
+
+    class _Future:
+        def __init__(self):
+            self._done = False
+            self._callbacks = []
+
+        def add_done_callback(self, cb):
+            self._callbacks.append(cb)
+
+        def done(self):
+            return self._done
+
+        def cancelled(self):
+            return False
+
+        def exception(self):
+            return None
+
+        def fire(self):
+            self._done = True
+            for cb in list(self._callbacks):
+                cb(self)
+
+    fut = _Future()
+    entry = register_detached_compression_pass(
+        session_id="sess-r2-l2", scope="scope-r2-l2", window=SimpleNamespace(compress_start=0),
+        holder=holder, future=fut, committed_probe=lambda: True,
+    )
+    assert entry is not None
+    monkeypatch.setattr("agent.detached_compression.find_compatible_detached_pass", lambda *a, **k: entry)
+    monkeypatch.setattr("agent.prepared_compaction._registry_scope", lambda compressor: "scope-r2-l2")
+
+    fence_checked = threading.Event()
+    real_fenced = __import__(
+        "agent.compression_lock_attestation", fromlist=["is_in_place_fenced"],
+    ).is_in_place_fenced
+
+    def _observed(holder_value):
+        result = real_fenced(holder_value)
+        if not result:
+            fence_checked.set()
+        return result
+
+    monkeypatch.setattr("agent.compression_lock_attestation.is_in_place_fenced", _observed)
+    agent = SimpleNamespace(deferred_continuation_max_seconds=5.0, session_id="sess-r2-l2")
+    outcome: dict = {}
+    waiter = threading.Thread(
+        target=dc._wait_for_detached_pass,
+        args=(agent, "sess-r2-l2", SimpleNamespace(), [], 0, outcome),
+        daemon=True,
+    )
+    # Production order: withdraw lands first, the done callback registers the commit afterwards.
+    withdraw(holder)
+    waiter.start()
+    try:
+        assert fence_checked.wait(2.0), "waiter never observed the withdrawn fence"
+        fut.fire()
+        waiter.join(3.0)
+        assert not waiter.is_alive()
+        assert outcome.get("ready") is True
+        assert outcome.get("reason") == "ready_detached", f"got {outcome!r}"
+    finally:
+        clear_detached_passes_for_tests()
+
+
+# --------------------------------------------------------------------------- r2 L3 orphan archives
+
+@pytest.mark.parametrize("failure", ["empty_checkpoint", "exception"])
+def test_issue_180_r2_l3_failed_checkpoint_cleans_trial_archives(monkeypatch, tmp_path, failure):
+    """L3: every non-adopt return after archive adoption cleans the trial-written archives."""
+    from agent.native_manual_compaction import try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    victim = _seed_victim_archive(tmp_path)
+    messages = _trial_messages()
+
+    def fake_create(**kwargs):
+        if failure == "exception":
+            raise RuntimeError("provider died")
+        return SimpleNamespace(status="completed", output=[])
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=30_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    out = try_native_manual_compaction(
+        agent, messages, system_message="System prompt", force=False, focus_topic=None, automatic=True,
+    )
+    assert out is None
+    assert (agent._last_native_checkpoint_decision or {}).get("bounded_adopted") is True
+    assert victim.is_file()
+    assert _pruned_files(tmp_path) == {victim.name}, "trial-written archives must be cleaned up"
+
+
+def test_issue_180_r2_l3_partial_archive_cleans_trial_archives(monkeypatch, tmp_path):
+    """L3: a partial archive (one of two rows written) leaves no orphan files behind."""
+    from agent.native_manual_compaction import try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    victim = _seed_victim_archive(tmp_path)
+    messages = _trial_messages()
+    messages.insert(
+        4, {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+    )
+    messages.insert(
+        5, {"role": "tool", "tool_call_id": "call_2", "tool_name": "read_file",
+            "content": "HEAD " + ("z" * 100_000) + " TAIL"},
+    )
+    import tools.results as results_mod
+
+    real_write = results_mod.write_pruned_original
+    writes = []
+
+    def _flaky_write(*args, **kwargs):
+        writes.append(args)
+        if len(writes) > 1:
+            return None
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(results_mod, "write_pruned_original", _flaky_write)
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(status="completed", output=[])
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=30_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    out = try_native_manual_compaction(
+        agent, messages, system_message="System prompt", force=False, focus_topic=None, automatic=True,
+    )
+    assert out is None
+    assert captured == []
+    assert writes, "the partial trial must have written at least one archive"
+    assert victim.is_file()
+    assert _pruned_files(tmp_path) == {victim.name}, "partial archive files must be cleaned up"
+
+
+def test_issue_180_r2_l3_archive_exception_cleans_trial_archives(monkeypatch, tmp_path):
+    """L3: an exception after a trial archive write still removes the files it wrote."""
+    from agent.native_manual_compaction import try_native_manual_compaction
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    victim = _seed_victim_archive(tmp_path)
+    messages = _trial_messages()
+    messages.insert(
+        4, {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_2", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        ]},
+    )
+    messages.insert(
+        5, {"role": "tool", "tool_call_id": "call_2", "tool_name": "read_file",
+            "content": "HEAD " + ("z" * 100_000) + " TAIL"},
+    )
+    import tools.results as results_mod
+
+    real_write = results_mod.write_pruned_original
+    writes = []
+
+    def _raising_write(*args, **kwargs):
+        writes.append(args)
+        if len(writes) > 1:
+            raise OSError("disk full mid-trial")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(results_mod, "write_pruned_original", _raising_write)
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(status="completed", output=[])
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=30_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    out = try_native_manual_compaction(
+        agent, messages, system_message="System prompt", force=False, focus_topic=None, automatic=True,
+    )
+    assert out is None
+    assert captured == []
+    assert writes, "the partial trial must have written at least one archive"
+    assert victim.is_file()
+    assert _pruned_files(tmp_path) == {victim.name}, "trial-written archives must be cleaned on error"
+
+
+# --------------------------------------------------------------------------- r2 L4 already_checkpointed
+
+def test_issue_180_r2_l4_already_checkpointed_reuses_checkpoint_not_local_summary():
+    """L4: the wrapper reuses the existing checkpoint for an unchanged already-checkpointed
+    history instead of silently running a blocking local text summary."""
+    from agent.native_manual_compaction import (
+        try_native_manual_compaction, wrap_compress_with_native_manual,
+    )
+    from tests.agent.test_issue_179_compaction_recovery import _checkpoint_agent
+
+    captured = []
+
+    def fake_create(**kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(
+            status="completed",
+            output=[SimpleNamespace(type="compaction", id="cmp_180", encrypted_content="enc")],
+        )
+
+    agent = _checkpoint_agent(responses_create=fake_create, window=200_000, reserve=16_000)
+    agent.max_tokens = 16_000
+    agent.context_compressor.max_tokens = 16_000
+    messages = [
+        {"role": "user", "content": "Remember canary DELTA-42."},
+        {"role": "assistant", "content": "Noted DELTA-42."},
+        {"role": "user", "content": "Continue."},
+    ]
+    first = try_native_manual_compaction(
+        agent, messages, system_message="System", force=False, focus_topic=None, automatic=True,
+    )
+    assert first is not None and len(captured) == 1
+    local_calls = []
+    wrapped = wrap_compress_with_native_manual(
+        agent, lambda msgs, **kw: local_calls.append(msgs) or msgs,
+        system_message="System", force=False, focus_topic=None, trigger="pre_api",
+    )
+    out = wrapped(list(messages))
+    assert len(captured) == 1, "identical history must not send a second compaction_trigger"
+    assert local_calls == [], "the unchanged history must not silently take a blocking local summary"
+    assert out == messages, "the existing checkpoint/history is reused unchanged"
+    assert (agent._last_native_checkpoint_decision or {}).get("reason") == "already_checkpointed"
+
+
+# --------------------------------------------------------------------------- r2 L5 structural regexes
+
+def test_issue_180_r2_l5_marker_and_pointer_reject_quoted_false_positives():
+    """L5: only generated marker/pointer forms count; a plain string quoting them does not."""
+    from agent.native_manual_compaction import bound_tool_results, is_bounded_tool_result
+    from tools.results import has_archive_pointer
+
+    # true generated forms: unarchived and archived, at every limit
+    original = "a" * 50_000 + " MIDDLE " + "b" * 50_000
+    for limit in (4000, 1000, 400, 120):
+        plain, trimmed, _ = bound_tool_results(
+            [{"role": "tool", "tool_call_id": "c1", "tool_name": "t", "content": original}], limit,
+        )
+        assert trimmed == 1 and is_bounded_tool_result(plain[0]["content"])
+        archived, trimmed, _ = bound_tool_results(
+            [{"role": "tool", "tool_call_id": "c1", "tool_name": "t", "content": original}], limit,
+            session_id="sess-l5", archive=True,
+        )
+        assert trimmed == 1 and is_bounded_tool_result(archived[0]["content"])
+        assert has_archive_pointer(archived[0]["content"])
+
+    # false-positive candidates: prose quoting the marker/pointer shapes in normal content
+    quoted_marker = (
+        "docs explain: [... tool result omitted 123 chars to keep the compaction request within the "
+        "context window; the full output stays recoverable ...] (example only)"
+    )
+    assert not is_bounded_tool_result(quoted_marker)
+    assert not is_bounded_tool_result(
+        "[... tool result omitted 123 chars to keep the compaction request within the context "
+        "window; the full output stays recoverable — see docs ...]\n"
+    )
+    assert not is_bounded_tool_result("[... tool result omitted 123 chars ...]")
+    quoted_pointer = (
+        "diff line: — full result: ~/.hermes/cache/pruned/other.txt\nnext line of normal output"
+    )
+    assert not has_archive_pointer(quoted_pointer)
+    assert not has_archive_pointer("prose mentioning — full result: ~/.hermes/cache/pruned/x.txt inline")

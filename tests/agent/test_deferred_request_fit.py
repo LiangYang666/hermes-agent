@@ -59,7 +59,10 @@ def test_uncapped_route_never_reuses_an_earlier_route_reservation():
     agent = _fit_agent(32_768, stale_reserve=65_535)
     assert not deferred_request_fits(agent, {"messages": _USER}, 77)
     assert not deferred_request_fits(agent, {"messages": _USER}, 40_000)
-    # The agent's own configured output cap IS the reserve used for an uncapped payload.
+    # The agent's own configured output cap IS the reserve used for an uncapped payload when the
+    # compressor carries no route cap (resolver precedence stays compressor-first, matching the
+    # compaction policy — review r2 B1).
+    agent.context_compressor.max_tokens = None
     agent.max_tokens = 1024
     assert deferred_request_fits(agent, {"messages": _USER}, 77)
     assert not deferred_request_fits(agent, {"messages": _USER}, 32_768 - 1024 + 1)

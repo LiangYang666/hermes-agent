@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_WAIT_SECONDS = 120.0
 MAX_WAIT_CEILING_SECONDS = 600.0
 _POLL_SECONDS = 0.05
+# The worker releases its fence lease before the future's done callback records the commit
+# (review r2 L2); a waiter that sees the fence gone waits this long for the callback instead of
+# treating the pass as cancelled.
+_FENCE_SETTLE_SECONDS = 2.0
 
 
 def _max_wait_seconds(agent: Any) -> float:
@@ -104,6 +108,7 @@ def _wait_for_detached_pass(
     _emit_waiting_status(agent, _max_wait)
     logger.info("Waiting for detached hygiene compaction to finish (session=%s max_wait=%.1fs)", session_id, _max_wait)
     deadline = started + _max_wait
+    fence_lost_at: Optional[float] = None
     while not entry.done.is_set():
         if entry.cancelled.is_set():
             outcome["reason"] = "cancelled"
@@ -111,9 +116,15 @@ def _wait_for_detached_pass(
         if entry.holder:
             from agent.compression_lock_attestation import is_in_place_fenced
 
-            if not is_in_place_fenced(entry.holder):
-                outcome["reason"] = "cancelled"
-                break
+            if not is_in_place_fenced(entry.holder) and not entry.done.is_set():
+                # The worker withdraws its fence lease in a finally BEFORE the future's done
+                # callback records the commit/cancel (review r2 L2). Give that callback a short
+                # bounded settle instead of misreporting a committed pass as cancelled.
+                if fence_lost_at is None:
+                    fence_lost_at = time.monotonic()
+                elif time.monotonic() - fence_lost_at >= _FENCE_SETTLE_SECONDS:
+                    outcome["reason"] = "cancelled"
+                    break
         if _interrupted(agent):
             outcome["reason"] = "host_cancelled"
             break

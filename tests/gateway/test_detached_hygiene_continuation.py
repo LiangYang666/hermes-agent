@@ -5,7 +5,9 @@ This goes through the real ``GatewayRunner._handle_message`` path: real pre-agen
 ``_hmwa_run_session_hygiene`` (turn-hold -> ``DetachedHygiene`` job + registry publication), real
 agent turn loop on a fresh agent (no in-process prepared pass), real persistence (Persistence
 handle), real settlement/delivery through the runner. Only the provider and tool boundaries are
-mocked, and the hygiene agent class is a test double whose summary is a real store compaction.
+mocked: the hygiene agent is a real AIAgent whose real ``_compress_context`` /
+``_plan_compaction_window`` run end to end against the real store, with the summary LLM call
+blocked/returned at the provider boundary.
 """
 from __future__ import annotations
 
@@ -19,20 +21,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agent.compression_lock_attestation import attest_in_place_fenced, lease_bound, withdraw
 from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.base import MessageEvent, SendResult
 from gateway.session import Platform, SessionEntry, SessionSource
-from persistence.conversation.messages import NewMessage
 from persistence_assembly import open_persistence, profile_scope
 
 _SESSION_KEY = "agent:main:telegram:dm:12345"
 _SESSION_ID = "sess-detached-180"
-_WINDOW = 1600
+_WINDOW = 8000
 _RESERVE = 16
 
 
-def _history(rows: int = 8, chars: int = 655) -> list[dict]:
+def _history(rows: int = 12, chars: int = 2450) -> list[dict]:
     out = []
     for i in range(rows // 2):
         out.append({"role": "user", "content": f"old-u{i} " + ("u" * chars), "message_uid": f"u{i}"})
@@ -101,7 +101,7 @@ def _build_runner(gateway_run, adapter):
     runner.session_store.get_or_create_session.return_value = SessionEntry(
         session_key=_SESSION_KEY, session_id=_SESSION_ID, created_at=datetime.now(),
         updated_at=datetime.now(), platform=Platform.TELEGRAM, chat_type="dm",
-        last_prompt_tokens=1400,
+        last_prompt_tokens=0,
     )
     runner.session_store.has_any_sessions.return_value = True
     runner.session_store.rewrite_transcript = MagicMock()
@@ -115,71 +115,42 @@ def _build_runner(gateway_run, adapter):
 
 
 def _make_hygiene_agent(store, release: threading.Event, events: dict):
-    from agent.context_compressor import ContextCompressor
+    """The real detached hygiene AIAgent (real ``_compress_context`` / ``_plan_compaction_window``).
 
-    holder = "detached-hyg-180"
-    result_holder = {}
+    Only the provider boundary is mocked: the summary LLM call blocks on *release* and then returns
+    the summary text. The commit, locking/fence, and window planning are production code.
+    """
+    from tests.agent.test_413_compression import _mock_response, _new_test_agent
 
-    def _plan(messages):
-        # Whole prefix except the last row: a real plan shape (start may differ from the turn's).
-        return list(messages), 0, 0, max(0, len(messages) - 1)
+    agent = _new_test_agent()
+    agent.session_id = _SESSION_ID
+    agent.persistence = store
+    agent._session_db = store
+    agent._end_session_on_close = False
+    agent._compression_feasibility_checked = True
+    agent.save_trajectories = False
+    agent.shutdown_memory_provider = MagicMock()
+    agent.close = MagicMock(side_effect=lambda: events["closed"].set())
+    cc = agent.context_compressor
+    cc.context_length = _WINDOW
+    cc.threshold_tokens = 6800
+    cc.max_tokens = _RESERVE
+    cc.protect_first_n = 1
+    cc.protect_last_n = 1
+    cc._session_id = _SESSION_ID
+    cc._persistence = store
+    cc._session_db = store
+    result_holder = {"compactions": 0}
 
-    engine = SimpleNamespace(
-        bind_session_state=MagicMock(),
-        _last_compress_aborted=False,
-        _last_aux_model_failure_model=None,
-        _session_db=store, _persistence=store, _session_id=_SESSION_ID,
-        max_tokens=_RESERVE, context_length=_WINDOW, threshold_tokens=1360,
-        prepared_compaction=None,
-        _plan_compaction_window=_plan,
-    )
+    def _summary_llm(**kwargs):
+        events["worker_started"].set()
+        if not release.wait(20):
+            events["cancelled"].set()
+            raise RuntimeError("hygiene summary released-cancelled")
+        result_holder["compactions"] += 1
+        return _mock_response(content="DETACHED-COMPACTED-SUMMARY", finish_reason="stop")
 
-    class _Agent:
-        def __init__(self):
-            self.session_id = _SESSION_ID
-            self._session_db = store
-            self.persistence = store
-            self._last_compaction_in_place = False
-            self.context_compressor = engine
-            self.shutdown_memory_provider = MagicMock()
-            self.close = MagicMock(side_effect=lambda: events["closed"].set())
-
-        def _compress_context(self, messages, *_args, commit_fence=None, **kwargs):
-            try:
-                if commit_fence is not None:
-                    commit_fence.mark_commit_watermark_fenced()
-                self._active_compression_lock_acquired_at = time.monotonic()
-                self._active_compression_lock_holder = holder
-                attest_in_place_fenced(holder, lease_bound(300.0))
-                wm = store.messages.active_watermark(_SESSION_ID)
-                events["worker_started"].set()
-                if commit_fence is not None:
-                    commit_fence.touch_progress()
-                if not release.wait(20):
-                    events["cancelled"].set()
-                    return messages, None
-                if commit_fence is not None and not commit_fence.begin_commit():
-                    return messages, None
-                try:
-                    store.messages.compact(
-                        _SESSION_ID,
-                        [NewMessage(role="assistant", content="DETACHED-COMPACTED-SUMMARY " + ("s" * 60),
-                                    compressed_summary=True, message_uid="detached-summary-180")],
-                        watermark=wm,
-                    )
-                    self._last_compaction_in_place = True
-                    events["committed"].set()
-                    result_holder["compactions"] += 1
-                    return ([{"role": "assistant", "content": "DETACHED-COMPACTED-SUMMARY"}], None)
-                finally:
-                    if commit_fence is not None:
-                        commit_fence.finish_commit()
-            finally:
-                withdraw(holder)
-                events["done"].set()
-
-    result_holder["compactions"] = 0
-    return _Agent(), result_holder
+    return agent, result_holder, _summary_llm
 
 
 def _install_real_turn_agent(monkeypatch, store, counters, turn_agents):
@@ -210,8 +181,10 @@ def _install_real_turn_agent(monkeypatch, store, counters, turn_agents):
         agent.deferred_continuation_max_seconds = 8.0
         cc = agent.context_compressor
         cc.context_length = _WINDOW
-        cc.threshold_tokens = 1300
+        cc.threshold_tokens = 7000
         cc.max_tokens = _RESERVE
+        cc.protect_first_n = 1
+        cc.protect_last_n = 1
         agent.max_tokens = _RESERVE
         cc._session_id = _SESSION_ID
         cc._persistence = store
@@ -259,6 +232,12 @@ async def test_detached_hygiene_commit_continues_real_gateway_turn_once(monkeypa
         monkeypatch.setattr(gateway_run.GatewayRunner, "persistence", store)
 
         from agent.model_metadata import estimate_messages_tokens_rough
+        from tests.agent.test_413_compression import _make_tool_defs
+
+        # Tool boundary only: the test's compressor refresh must see the same tiny web_search toolset
+        # the agents were constructed with (never the full default tool catalog).
+        monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda *a, **k: _make_tool_defs("web_search"))
+        monkeypatch.setattr("tools.schemas.check_toolset_requirements", lambda *a, **k: {})
 
         counters = {"dispatch": 0, "tool_side_effects": 0, "agent_runs": 0, "turn_compress_calls": 0}
         turn_agents: list = []
@@ -293,20 +272,23 @@ async def test_detached_hygiene_commit_continues_real_gateway_turn_once(monkeypa
         monkeypatch.setattr(GatewayTurnHygieneMixin, "_hygiene_default_settings", _defaults)
 
         runner._session_has_compression_in_flight = AsyncMock(return_value=False)
-        holder = "detached-hyg-180"
 
         async def _read_lock(key):
-            from agent.compression_lock_attestation import is_in_place_fenced
             from gateway.run_compression_hold import CompressionLockRead
 
-            active = is_in_place_fenced(holder)
-            return CompressionLockRead(active, holder if active else None)
+            holder = store.coordination.get_compression_lock_holder(session_id=_SESSION_ID)
+            if isinstance(holder, str) and holder:
+                return CompressionLockRead(True, holder)
+            return CompressionLockRead(False)
 
         runner._read_compression_lock = _read_lock
 
         release = threading.Event()
         events = {n: threading.Event() for n in ("worker_started", "committed", "done", "closed", "cancelled")}
-        hyg_agent, hyg_out = _make_hygiene_agent(store, release, events)
+        hyg_agent, hyg_out, hyg_summary_llm = _make_hygiene_agent(store, release, events)
+
+        # Provider boundary only: the summary LLM call blocks on `release` then returns the summary.
+        monkeypatch.setattr("agent.context_compressor.call_llm", hyg_summary_llm)
 
         async def _build_hyg_agent(self, _model, _runtime, session_entry):
             return hyg_agent, store
@@ -337,11 +319,21 @@ async def test_detached_hygiene_commit_continues_real_gateway_turn_once(monkeypa
         assert estimate_messages_tokens_rough(stamped_prior) < int(_WINDOW * 0.95) - 40
         runner.session_store.load_transcript.return_value = copy.deepcopy(stamped_prior)
 
+        # Deterministic ordering: release the blocked summary worker only once the live turn has
+        # actually entered the bounded detached-pass wait (no wall-clock sleep).
+        turn_waiting = threading.Event()
+        import agent.deferred_continuation as dc_mod
+
+        real_wait_detached = dc_mod._wait_for_detached_pass
+
+        def _observed_wait_detached(agent, session_id, compressor, working, start, outcome):
+            turn_waiting.set()
+            return real_wait_detached(agent, session_id, compressor, working, start, outcome)
+
+        monkeypatch.setattr(dc_mod, "_wait_for_detached_pass", _observed_wait_detached)
+
         async def _release_later():
-            while not events["worker_started"].is_set():
-                await asyncio.sleep(0.01)
-            # Hold long enough that the turn reaches the deferred wait before the commit lands.
-            await asyncio.sleep(1.0)
+            await asyncio.to_thread(turn_waiting.wait, 15.0)
             release.set()
 
         releaser = asyncio.create_task(_release_later())
@@ -350,26 +342,30 @@ async def test_detached_hygiene_commit_continues_real_gateway_turn_once(monkeypa
         finally:
             releaser.cancel()
             release.set()
+            await asyncio.to_thread(events["closed"].wait, 5.0)
             await asyncio.sleep(0)
         assert result == "Done after continuation", "the real gateway turn settled with the continued final response"
         await asyncio.sleep(0.05)
+        assert turn_waiting.is_set(), "the live turn must have reached the detached-pass wait"
 
         # Counts, separately: one worker + one commit, one initial dispatch + one continuation,
         # one tool side effect, no second checkpoint on the turn agent, one adoption of the commit.
-        assert events["worker_started"].is_set() and events["committed"].is_set()
+        assert events["worker_started"].is_set()
         assert hyg_out["compactions"] == 1
+        counters["worker_commits"] = int(bool(store.messages.latest_active_summary(_SESSION_ID)))
+        assert counters["worker_commits"] == 1, "the real hygiene commit landed one summary row"
         assert counters["dispatch"] == 2, "one initial model call + exactly one automatic continuation"
         assert counters["tool_side_effects"] == 1
         assert counters["turn_compress_calls"] == 0, "no second checkpoint/summary hidden in the turn"
         assert counters["agent_runs"] == 1
         assert len(turn_agents) == 1
         rows = [m.as_openai_message() for m in store.messages.read_conversation(_SESSION_ID)]
-        assert sum(1 for r in rows if r.get("message_uid") == "detached-summary-180") == 1
+        assert sum(1 for r in rows if "DETACHED-COMPACTED-SUMMARY" in str(r.get("content"))) == 1
         assert sum(1 for r in rows if r["role"] == "user" and r.get("content") == "hello") == 1
         assert sum(1 for r in rows if r["role"] == "tool") == 1
         assert sum(1 for r in rows if r["role"] == "assistant" and r.get("content") == "Done after continuation") == 1
         # The committed transcript is what the continuation was built from.
-        assert not any("old-u0" in str(r.get("content")) for r in rows)
+        assert not any("old-a2" in str(r.get("content")) for r in rows), "summarized middle rows were compacted"
         # Real gateway settlement: the response that left `_handle_message` is the continued one,
         # and the durable transcript/persistence were settled by the gateway runner in this same turn.
         assert result == "Done after continuation"

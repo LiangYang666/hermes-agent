@@ -536,7 +536,6 @@ def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> di
         outcome = wait_for_compatible_prepared_pass(agent, state.messages)
         already_armed = bool(getattr(agent, "_continuation_armed_this_turn", False))
         if outcome.get("ready") and not already_armed:
-            refund_unsent_api_attempt(agent, state)
             if outcome.get("detached"):
                 # Issue #180 D gateway topology: the detached hygiene pass committed the compacted
                 # transcript. Reload it (no new input, accepted row kept once) and resume the
@@ -547,17 +546,19 @@ def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> di
                     outcome["reason"] = "detached_reload_failed"
                     outcome["ready"] = False
                 else:
+                    refund_unsent_api_attempt(agent, state)
                     arm_continuation(agent, state, detached=True)
                     return None
             else:
+                refund_unsent_api_attempt(agent, state)
                 arm_continuation(agent, state)
                 return None
         if outcome.get("ready"):
             # Issue #180 D review nit: one continuation arm per turn. A second ready->arm would
-            # loop without a new decision, so settle the explicit terminal instead.
+            # loop without a new decision, so settle the explicit terminal instead. The terminal
+            # refunds the unsent attempt itself (review r2 L1: refund exactly once).
             from agent.conversation_loop import _over_budget_terminal_result
 
-            refund_unsent_api_attempt(agent, state)
             try:
                 agent._continuation_fit_guard = False
             except Exception:

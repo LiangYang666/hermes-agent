@@ -158,9 +158,10 @@ def resolve_output_reserve(agent: Any, payload: Any = None) -> tuple[Optional[in
         return noted, "noted_request"
 
     compressor = getattr(agent, "context_compressor", None)
-    # The agent's current output cap wins over a value copied onto the compressor earlier
-    # (a stale route reservation); both stay before the model catalog/config fallbacks.
-    candidates = [getattr(agent, "max_tokens", None), getattr(compressor, "max_tokens", None)]
+    # Precedence unchanged from the original resolver: the compressor's route cap first, then the
+    # agent's value; the policy and deferred_request_fits share this one resolver (#180 B/F2) and
+    # must not shift its ordering (review r2 B1).
+    candidates = [getattr(compressor, "max_tokens", None), getattr(agent, "max_tokens", None)]
     with suppress(Exception):
         from agent.agent_init import _compressor_max_tokens
 
