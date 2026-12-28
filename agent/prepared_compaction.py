@@ -389,8 +389,10 @@ def _revision_stale(planned: Optional[tuple], current: Optional[tuple]) -> bool:
         return True
     if c_count < p_count or c_max < p_max:
         return True  # rows removed (rewound, undo, compaction)
-    if c_count == p_count and c_max == p_max and c_tx != p_tx:
-        return True  # in-place rewrite of the covered rows
+    if c_tx != p_tx:
+        # The session-wide transcript revision only moves on an in-place row rewrite, so a changed
+        # counter means some covered row may have been rewritten even when rows were appended too.
+        return True
     return False
 
 

@@ -1063,6 +1063,7 @@ def test_revision_stale_scopes_to_covered_rows():
     assert _revision_stale((ids, 5, 10, 7), (ids, 7, 12, 7)) is False, "append tail is harmless"
     assert _revision_stale((ids, 5, 10, 7), (ids, 5, 8, 7)) is True, "rows removed / rewound"
     assert _revision_stale((ids, 5, 10, 7), (ids, 5, 10, 8)) is True, "in-place rewrite of covered rows"
+    assert _revision_stale((ids, 5, 10, 7), (ids, 6, 11, 8)) is True, "append plus in-place rewrite is stale"
     assert _revision_stale((ids, 5, 10, 7), (("S2",), 5, 10, 7)) is True, "lineage changed"
     assert _revision_stale(("rev", 1), ("rev", 2)) is True, "opaque revision shape is strict"
 
