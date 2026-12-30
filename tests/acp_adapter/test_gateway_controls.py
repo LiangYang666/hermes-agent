@@ -24,7 +24,7 @@ async def test_cancel_uses_observed_generation_and_mutations_fail_explicitly(tmp
     # holds is what the operator wanted anyway, so `stale_generation` is silence rather than an error.
     await agent.cancel("shared")
     assert [method for method, _ in calls] == ["session.interrupt"]
-    assert calls[0][1] == {"session_id": "shared", "execution_generation": 4}
+    assert calls[0][1] == {"session_id": "shared", "execution_generation": 4, "hold_queue": False}
     calls.clear()
     # Our own queued admission is cancelled by identity; a stale answer propagates verbatim
     # (the receipt lookup is the next call, which this authority also refuses).

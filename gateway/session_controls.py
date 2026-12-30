@@ -1359,7 +1359,8 @@ class AuthorityConnection:
             # Stopped in this RPC: an editor that exits right after its cancel never sends a follow-up
             # interrupt. A stale generation means the turn already settled.
             try:
-                await self.interrupt(ref, {'execution_generation': receipt.execution_generation})
+                await self.interrupt(ref, {'execution_generation': receipt.execution_generation,
+                                           'hold_queue': False})
             except AuthorityRefusal as exc:
                 if exc.reason != 'stale_generation':
                     raise
@@ -1370,7 +1371,7 @@ class AuthorityConnection:
         # API and ACP do) instead of refusing while the withdrawn prompt runs.
         row = await self.authority.cancel_or_claimed(self.actor, ref, admission_id)
         if row is not None:
-            await self.interrupt(ref, {'execution_generation': row['generation']})
+            await self.interrupt(ref, {'execution_generation': row['generation'], 'hold_queue': False})
         return asdict(await self.authority.receipt(self.actor, ref, admission_id))
 
     async def resolve_unknown(self, ref, params):

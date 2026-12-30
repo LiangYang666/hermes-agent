@@ -49,7 +49,8 @@ async def test_cancel_queued_admission_stops_the_running_generation_not_the_queu
     await agent.cancel('s')
     methods = [call.args[0] for call in agent._gateway.rpc.await_args_list]
     assert methods == ['prompt.receipt', 'session.interrupt']
-    assert agent._gateway.rpc.await_args.kwargs == {'session_id': 's', 'execution_generation': 7}
+    assert agent._gateway.rpc.await_args.kwargs == {'session_id': 's', 'execution_generation': 7,
+                                                   'hold_queue': False}
     assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
 
 
@@ -133,7 +134,8 @@ async def test_cancel_interrupts_only_when_our_admission_is_the_one_running():
     agent._gateway.rpc.side_effect = rpc
     await agent.cancel('s')
     calls = {call.args[0]: call.kwargs for call in agent._gateway.rpc.await_args_list}
-    assert calls['session.interrupt'] == {'session_id': 's', 'execution_generation': 8}
+    assert calls['session.interrupt'] == {'session_id': 's', 'execution_generation': 8,
+                                          'hold_queue': False}
     assert (await settle(agent, task, 'cancelled')).stop_reason == 'cancelled'
 
 
@@ -198,7 +200,7 @@ async def test_cancel_without_an_acp_prompt_stops_the_sessions_running_turn():
     agent = agent_with_queued_prompt()
     await agent.cancel('s')
     agent._gateway.rpc.assert_awaited_once_with(
-        'session.interrupt', session_id='s', execution_generation=7)
+        'session.interrupt', session_id='s', execution_generation=7, hold_queue=False)
 
 
 @pytest.mark.asyncio
@@ -216,7 +218,7 @@ async def test_cancel_of_a_turn_that_just_settled_is_not_an_error():
     agent._gateway.rpc.side_effect = GatewayClientError('stale_generation')
     await agent.cancel('s')
     agent._gateway.rpc.assert_awaited_once_with(
-        'session.interrupt', session_id='s', execution_generation=7)
+        'session.interrupt', session_id='s', execution_generation=7, hold_queue=False)
 
 
 @pytest.mark.asyncio
@@ -338,6 +340,6 @@ async def test_interrupt_completion_race_rechecks_exact_admission():
         ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
         ('prompt.cancel', {'session_id': 's', 'admission_id': 'ours'}),
         ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
-        ('session.interrupt', {'session_id': 's', 'execution_generation': 8}),
+        ('session.interrupt', {'session_id': 's', 'execution_generation': 8, 'hold_queue': False}),
         ('prompt.receipt', {'session_id': 's', 'admission_id': 'ours'}),
     ]

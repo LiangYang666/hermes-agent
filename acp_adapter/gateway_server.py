@@ -94,6 +94,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         from hermes_cli.gateway_runtime import gateway_profile_home
         self._home = gateway_profile_home(get_hermes_home())
         self._snapshots = {}
+        # Session -> last goal snapshot revision delivered over ACP. The owner republishes the same
+        # control snapshot on attach and after every turn; suppressing duplicates keeps the frame a
+        # state replacement, not a stream of unchanged goal bars.
+        self._goal_revisions = {}
+        # Sessions whose last projected goal snapshot was non-null. Stop only calls goal.pause when
+        # this is true, so a plain chat cancel never sends an owner control RPC it does not need.
+        self._goal_present = set()
         self._event_task = None
         self._terminals = {}
         self._streamed = {}
@@ -427,10 +434,42 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             await self._project_usage(session_id, editor_id,
                                       await (await self._client()).rpc("session.stats", session_id=session_id))
             await self._project_tool_inventory(session_id, editor_id)
+            await self._project_goal(session_id, editor_id)
         except Exception:
             # Boundary: a detached editor or a refused read is not the attach's failure.
             logger.debug("ACP post-attach notices for %s not delivered", session_id, exc_info=True)
         await self._notify_project_skills(session_id, editor_id, (info or {}).get("cwd"))
+
+    async def _project_goal(self, session_id, editor_id):
+        """Project the session's native Hermes goal once on attach (best-effort state, like background)."""
+        self._goal_revisions.pop(session_id, None)
+        try:
+            result = await (await self._client()).rpc("session.control.read", session_id=session_id)
+        except Exception:
+            logger.debug("goal snapshot read for %s refused", session_id, exc_info=True)
+            return
+        control = result.get("control") if isinstance(result, dict) else None
+        if isinstance(control, dict):
+            await self._project_goal_snapshot(session_id, editor_id, control)
+
+    async def _project_goal_snapshot(self, session_id, editor_id, control):
+        """Push a goal snapshot as ``_meta.hermes.kind == "goal"`` (state, replaced wholesale)."""
+        revision = control.get("revision") if isinstance(control.get("revision"), str) else ""
+        if self._goal_revisions.get(session_id) == revision:
+            return
+        self._goal_revisions[session_id] = revision
+        if control.get("goal") is None:
+            self._goal_present.discard(session_id)
+        else:
+            self._goal_present.add(session_id)
+        from acp_adapter.events import make_goal_update
+        update = make_goal_update(control.get("goal"), revision=revision)
+        if update is None or self._conn is None:
+            return
+        try:
+            await self._conn.session_update(session_id=editor_id, update=update)
+        except Exception:
+            logger.debug("goal frame for %s not delivered", session_id, exc_info=True)
 
     async def _project_tool_inventory(self, session_id, editor_id):
         """Push the enabled tools' schemas once so a cockpit can show a tool's parameter shape on
@@ -610,7 +649,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 return
             try:
                 await client.rpc("session.interrupt", session_id=session_id,
-                                 execution_generation=receipt["execution_generation"])
+                                 execution_generation=receipt["execution_generation"], hold_queue=False)
             except GatewayClientError as interrupt_exc:
                 if str(interrupt_exc) != "stale_generation":
                     raise
@@ -774,11 +813,91 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 for iid in input_ids:
                     self._discard_input(self._unacked_inputs, session_id, iid)
 
+    async def ext_method(self, method, params):
+        """ACP extension door for the cockpit's structured goal controls.
+
+        The desktop uses the gateway's `session.control` for card buttons; ACP had no typed method
+        for that. This forwards only goal-related actions to the same owner verb (which enforces
+        local source, permission and state rules), then returns its snapshot for the caller.
+        """
+        if method != "hermes/session_control":
+            raise GatewayClientError(f"unsupported extension method: {method}")
+        if not isinstance(params, dict):
+            raise GatewayClientError("invalid parameters")
+        if set(params) - {"sessionId", "action", "args"}:
+            raise GatewayClientError("invalid parameters")
+        session_id, action = params.get("sessionId"), params.get("action")
+        args = params.get("args")
+        if args is None:
+            args = {}
+        if (not isinstance(session_id, str) or not session_id or not isinstance(action, str)
+                or not isinstance(args, dict)):
+            raise GatewayClientError("invalid parameters")
+        if action not in {
+            "goal.pause", "goal.resume", "goal.clear", "goal.unwait", "goal.edit",
+            "subgoal.add", "subgoal.remove", "subgoal.clear",
+        }:
+            raise GatewayClientError(f"unsupported goal action: {action}")
+        session_id = self._aliases.get(session_id, session_id)
+        if session_id not in self._snapshots:
+            raise GatewayClientError("not_found")
+        client = await self._client()
+        reply = await client.rpc("session.control", session_id=session_id, action=action, args=args)
+        if action == "goal.resume":
+            self._dispatch_goal_resume(session_id, reply)
+        return reply
+
+    def _dispatch_goal_resume(self, session_id, reply):
+        """Submit the gateway-built resume continuation as a hidden turn.
+
+        ``session.control`` answers ``goal.resume`` with a ``send`` directive plus a
+        ``goal_resume`` token; a client has to submit that message for the paused goal to
+        actually move again (the gateway never submits on its own). ACP has no client-side
+        prompt queue here, so the adapter acts as that client and runs the continuation
+        through the same prompt path, keeping Stop/Close and the terminal projection working.
+        """
+        if not isinstance(reply, dict):
+            return
+        dispatch, token = reply.get("dispatch"), reply.get("goal_resume")
+        message = dispatch.get("message") if isinstance(dispatch, dict) else None
+        if (not isinstance(token, str) or not token or not isinstance(message, str) or not message
+                or dispatch.get("type") != "send"):
+            return
+        task = asyncio.create_task(self._run_goal_resume(session_id, message, token))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _run_goal_resume(self, session_id, message, token):
+        try:
+            await self.prompt([acp.text_block(message)], session_id,
+                               goal_resume=token, display_kind="hidden")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("goal resume continuation failed for %s", session_id, exc_info=True)
+            try:
+                client = await self._client()
+                await client.rpc("session.control", session_id=session_id,
+                                 action="goal.pause", args={})
+            except Exception:
+                logger.debug("goal pause rollback after resume failure for %s was refused",
+                             session_id, exc_info=True)
+
     async def cancel(self, session_id, **kwargs):
         session_id = self._aliases.get(session_id, session_id)
         if session_id not in self._snapshots:
             raise GatewayClientError("not_found")
         await self._cancel_session_work(session_id, foreign_turn=True)
+        # A Stop must pause an active native goal too, not just interrupt this turn. The gateway
+        # interrupt path already pauses when hold_queue is false, but cancellation of our own queued
+        # admission goes through prompt.cancel; an explicit owner pause covers both shapes and is
+        # harmless when no goal exists.
+        if session_id in self._goal_present:
+            try:
+                client = await self._client()
+                await client.rpc("session.control", session_id=session_id, action="goal.pause", args={})
+            except Exception:
+                logger.debug("goal pause after ACP stop for %s was refused", session_id, exc_info=True)
 
     async def close_session(self, session_id, **kwargs):
         """``session/close``: the editor is done with this thread but keeps running. Cancel our work in it
@@ -852,7 +971,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         client = await self._client()
         try:
             await client.rpc("session.interrupt", session_id=session_id,
-                             execution_generation=generation)
+                             execution_generation=generation, hold_queue=False)
         except GatewayClientError as exc:
             if str(exc) == "stale_generation":
                 return
@@ -1172,6 +1291,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         submit = {'text': text}
         if attachments:
             submit['attachments'] = attachments
+        # Gateway-originated goal resume: the dispatch's turn must carry its resume token and stay
+        # off the operator's transcript, exactly as the desktop client submits it.
+        if isinstance(kwargs.get('goal_resume'), str) and kwargs['goal_resume']:
+            submit['goal_resume'] = kwargs['goal_resume']
+        if kwargs.get('display_kind') == 'hidden':
+            submit['display_kind'] = 'hidden'
         # ACP `session/prompt` `_meta.hermesStudio` carries the per-turn surface (Studio dispatch /
         # completion / live call). It is a model-bound note, never a replacement for `text`.
         from gateway.session_surface import submit_surface_fields
@@ -1491,6 +1616,11 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             await self._project_session_state(kind, sid, editor_id, payload, event)
             return
         if await self._gap_guard(kind, sid, aid):
+            return
+        if kind == "session.control.update":
+            control = payload.get("control") if isinstance(payload, dict) else None
+            if isinstance(control, dict):
+                await self._project_goal_snapshot(sid, editor_id, control)
             return
         if kind in {"approval.request", "clarify.request"}:
             self._permission(sid, payload)
