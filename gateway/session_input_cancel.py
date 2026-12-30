@@ -162,7 +162,7 @@ async def cancel_batch(controls, ref: SessionRef, input_ids: list[str], admissio
     # Pass 2: interrupt running turns after all queued work has been withdrawn.
     for generation in dict.fromkeys(started_generations):
         try:
-            await controls.interrupt(ref, {'execution_generation': generation})
+            await controls.interrupt(ref, {'execution_generation': generation, 'hold_queue': False})
         except AuthorityRefusal as exc:
             if exc.reason != 'stale_generation':
                 raise

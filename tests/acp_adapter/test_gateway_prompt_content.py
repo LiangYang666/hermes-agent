@@ -56,6 +56,20 @@ async def test_text_only_prompt_keeps_plain_submit(tmp_path, monkeypatch):
     assert params['text'] == 'hello' and 'attachments' not in params
 
 
+@pytest.mark.asyncio
+async def test_goal_resume_prompt_carries_token_and_hidden_display(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    agent = GatewayACPAgent()
+    agent._gateway = _Client(agent)
+    agent._snapshots['s'] = {}
+    await agent.prompt([TextContentBlock(type='text', text='Continue toward goal')], 's',
+                       goal_resume='resume-token', display_kind='hidden')
+    ((method, params),) = agent._gateway.calls
+    assert method == 'prompt.submit'
+    assert params['goal_resume'] == 'resume-token'
+    assert params['display_kind'] == 'hidden'
+
+
 @pytest.fixture
 def image_host():
     """A real HTTP server on loopback serving one PNG (the editor's remote image URL)."""

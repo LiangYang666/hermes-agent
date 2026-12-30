@@ -87,6 +87,24 @@ def make_background_update(tasks: Any) -> Any | None:
     return update
 
 
+def make_goal_update(goal: Any, *, revision: Any = "") -> Any | None:
+    """The owner's persistent goal as an ACP state frame (``_meta.hermes.kind == "goal"``).
+
+    Goal state is STATE, like ``background``: the whole snapshot replaces the previous one, and a
+    ``None`` goal is the explicit "no goal / cleared" value a host uses to retire the goal bar.
+    ``revision`` lets the adapter avoid re-sending an unchanged snapshot on every attach.
+    """
+    if goal is not None and not isinstance(goal, dict):
+        return None
+    import acp as _acp
+    update = _acp.update_agent_thought_text("")
+    payload: dict[str, Any] = {"kind": "goal", "goal": goal}
+    if isinstance(revision, str) and revision:
+        payload["revision"] = revision
+    update.field_meta = {"hermes": payload}
+    return update
+
+
 def make_project_skills_update(root: str, count: int) -> Any:
     """「这个仓库有 N 个项目 skill 没启用」 as the ACP frame a host turns into a decidable card.
 
