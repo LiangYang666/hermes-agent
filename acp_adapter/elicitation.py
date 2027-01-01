@@ -35,8 +35,14 @@ def build_clarify_elicitation(session_id: str, prompt: dict) -> dict[str, Any]:
         schema = {"type": "string", "enum": choices}
         if prompt.get("multi_select"):
             schema = {"type": "array", "items": schema}
-    return {"sessionId": session_id, "mode": "form", "message": prompt["question"],
-            "requestedSchema": {"type": "object", "properties": {"answer": schema}, "required": ["answer"]}}
+    request = {"sessionId": session_id, "mode": "form", "message": prompt["question"],
+               "requestedSchema": {"type": "object", "properties": {"answer": schema}, "required": ["answer"]}}
+    # The gateway's clarify window (config `clarify_timeout`, default 90s) is the real deadline.
+    # Pass it so an editor's question card expires when the agent has already moved on instead of
+    # offering an answer that clarify.respond can no longer accept.
+    if prompt.get("timeout_s"):
+        request["_meta"] = {"hermes": {"timeoutS": prompt["timeout_s"]}}
+    return request
 
 
 def elicited_answer(response: Any) -> str | None:
