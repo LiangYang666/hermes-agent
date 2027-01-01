@@ -115,6 +115,12 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         # Session -> editor MCP servers a replacement connection must re-attach.
         self._editor_mcp = {}
         self._permissions = {}
+        # /btw bridge: task_id -> (gateway session id, future). The side question runs on the
+        # gateway; `btw.complete` arrives on the shared event stream and resolves the ACP
+        # extension request that asked for it. `_btw_results` closes the spawn-fast race: the
+        # event can land before the extension's caller has the task_id back.
+        self._btw_waiters: dict[str, tuple[str, asyncio.Future]] = {}
+        self._btw_results: dict[str, dict] = {}
         self._admissions = {}
         self._submitting: dict[str, int] = {}
         self._closing: dict[str, int] = {}
@@ -814,12 +820,16 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                     self._discard_input(self._unacked_inputs, session_id, iid)
 
     async def ext_method(self, method, params):
-        """ACP extension door for the cockpit's structured goal controls.
+        """ACP extension door for the cockpit's structured goal controls and /btw.
 
         The desktop uses the gateway's `session.control` for card buttons; ACP had no typed method
         for that. This forwards only goal-related actions to the same owner verb (which enforces
         local source, permission and state rules), then returns its snapshot for the caller.
+        `hermes/btw` asks a side question over the gateway's canonical conversation snapshot and
+        waits for its `btw.complete` event, so the answer never enters the main transcript.
         """
+        if method == "hermes/btw":
+            return await self._ext_btw(params)
         if method != "hermes/session_control":
             raise GatewayClientError(f"unsupported extension method: {method}")
         if not isinstance(params, dict):
@@ -846,6 +856,47 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         if action == "goal.resume":
             self._dispatch_goal_resume(session_id, reply)
         return reply
+
+    async def _ext_btw(self, params):
+        """`/btw` over ACP: ask the gateway and wait for this task's `btw.complete`."""
+        if not isinstance(params, dict):
+            raise GatewayClientError("invalid parameters")
+        if set(params) - {"sessionId", "question"}:
+            raise GatewayClientError("invalid parameters")
+        session_id, question = params.get("sessionId"), params.get("question")
+        if not isinstance(session_id, str) or not session_id or not isinstance(question, str):
+            raise GatewayClientError("invalid parameters")
+        question = question.strip()
+        if not question:
+            raise GatewayClientError("question required")
+        session_id = self._aliases.get(session_id, session_id)
+        if session_id not in self._snapshots:
+            raise GatewayClientError("not_found")
+        client = await self._client()
+        reply = await client.rpc("prompt.btw", session_id=session_id, text=question)
+        task_id = reply.get("task_id") if isinstance(reply, dict) else None
+        if not isinstance(task_id, str) or not task_id:
+            raise GatewayClientError("btw did not return a task id")
+        ready = self._btw_results.pop(task_id, None)
+        if ready is None:
+            future = asyncio.get_running_loop().create_future()
+            self._btw_waiters[task_id] = (session_id, future)
+            try:
+                ready = await asyncio.wait_for(future, timeout=240)
+            except TimeoutError:
+                raise GatewayClientError("btw_timeout") from None
+            finally:
+                self._btw_waiters.pop(task_id, None)
+        text = ready.get("text") if isinstance(ready, dict) else ""
+        return {"taskId": task_id, "text": str(text or "")}
+
+    def _fail_btw_waiters(self, exc, session_id=None):
+        for task_id, (sid, future) in list(self._btw_waiters.items()):
+            if session_id is not None and sid != session_id:
+                continue
+            self._btw_waiters.pop(task_id, None)
+            if not future.done():
+                future.set_exception(exc)
 
     def _dispatch_goal_resume(self, session_id, reply):
         """Submit the gateway-built resume continuation as a hidden turn.
@@ -928,6 +979,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 return CloseSessionResponse()
             for key in [key for key in self._permissions if key[0] == session_id]:
                 self._permissions.pop(key).cancel()
+            self._fail_btw_waiters(GatewayClientError("session_closed"), session_id=session_id)
             for held in (self._editor_mcp, self._adopted, self._resumes, self._message_ids, self._titles,
                          self._modes, self._configs, self._usage, self._unacked, self._unacked_inputs):
                 held.pop(session_id, None)
@@ -1604,6 +1656,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             # Boundary: ANY projection failure must reach every waiter (prompt/load re-raise
             # ``_failure``), or they block forever on ``_changed``.
             logger.debug("ACP gateway event projection stopped", exc_info=True)
+            self._fail_btw_waiters(exc)
             async with self._changed:
                 self._failure = exc
                 self._changed.notify_all()
@@ -1614,6 +1667,17 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         aid = event.get("admission_id")
         if kind in {"session.info", "session.updated", "session.usage", "session.tools_changed"}:
             await self._project_session_state(kind, sid, editor_id, payload, event)
+            return
+        if kind == "btw.complete":
+            task_id = payload.get("task_id") if isinstance(payload, dict) else None
+            if task_id:
+                waiter = self._btw_waiters.pop(task_id, None)
+                if waiter and not waiter[1].done():
+                    waiter[1].set_result(payload)
+                else:
+                    self._btw_results[task_id] = payload
+                    if len(self._btw_results) > 64:
+                        self._btw_results.pop(next(iter(self._btw_results)))
             return
         if await self._gap_guard(kind, sid, aid):
             return
@@ -1924,4 +1988,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         if self._permissions:
             await asyncio.gather(*self._permissions.values(), return_exceptions=True)
             self._permissions.clear()
+        for key, (_sid, future) in list(self._btw_waiters.items()):
+            self._btw_waiters.pop(key, None)
+            if not future.done():
+                future.set_exception(GatewayClientError("closed"))
         await self._teardown()

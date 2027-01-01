@@ -40,6 +40,7 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
     "undo": ("Remove the last N user turns and their replies", "number of turns"),
     "retry": ("Resend the last user message", None),
     "goal": ("Set or control a persistent goal", "objective, or status|pause|resume|clear|add <criterion>"),
+    "btw": ("Ask a side question without changing this conversation", "question"),
 }
 
 
