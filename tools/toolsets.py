@@ -200,12 +200,13 @@ TOOLSETS = {
     ),
 
     # Full Hermes toolsets (CLI + messaging platforms). All share the core tools;
-    # there is deliberately no agent-callable send_message tool. hermes-acp is the
-    # coding posture minus the interactive clarify UI.
+    # there is deliberately no agent-callable send_message tool. hermes-acp keeps
+    # clarify: ACP clients with form elicitation get a real question card, and older
+    # clients still get the adapter's permission-card fallback.
     "hermes-acp": _ts(
-        "Editor integration (VS Code, Zed, JetBrains) — coding-focused tools without "
-        "messaging, audio, or clarify UI",
-        [t for t in _CODING_TOOLS if t != "clarify"],
+        "Editor integration (VS Code, Zed, JetBrains) — coding-focused tools with "
+        "messaging and audio excluded, plus clarify for interactive questions",
+        _CODING_TOOLS,
     ),
     "hermes-api-server": _ts(
         "OpenAI-compatible API server — full agent tools accessible via HTTP (no "
