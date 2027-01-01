@@ -179,6 +179,17 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     client: CanonicalClientLabel | None = None
     reasoning_effort: str | None = None
     reasoning_effort_wire: str | None = None
+    base_url: str | None = None
+    # Reasoned defaults/source and Persistent projection (issue #190).
+    reasoning_default: str | None = None
+    reasoning_default_source: str | None = None
+    reasoning_session_override: str | None = None
+    reasoning_source: str | None = None
+    reasoning_unresolved: bool | None = None
+    reasoning_effective: str | None = None
+    reasoning_effective_wire: str | None = None
+    persistent: dict[str, JsonValue] | None = None
+    reasoning_profile: dict[str, JsonValue] | None = None
     service_tier: str | None = None
     fast: bool | None = None
     title: str | None = None

@@ -656,16 +656,41 @@ def local_session_info(authority, ref):
     # Route identity for the reasoning source/default projection: the same effective config the
     # effort fields read, so a saved per-model/route default matches the wire that actually runs.
     route_config: dict = {}
+    route_next_model = ''
+    profile_route_config: dict = {}
     route_provider, route_base_url, route_api_mode = '', '', ''
     if policy is not None:
         try:
-            route_config, _next_model = policy.effective(authority, secrets=False)
+            route_config, route_next_model = policy.effective(authority, secrets=False)
             route_block = route_config.get('model') if isinstance(route_config.get('model'), dict) else {}
             route_provider = str(route_block.get('provider') or '')
             route_base_url = str(route_block.get('base_url') or '')
             route_api_mode = str(route_block.get('api_mode') or '')
         except Exception:
             route_config = {}
+        try:
+            from gateway.session_policy import profile_config
+            profile_route_config = profile_config(authority)
+        except Exception:
+            profile_route_config = route_config
+        # A session reasoning pin is written into the frozen policy by the owner mutation, while a
+        # warm agent's next_turn_view can still carry the previous turn's level. When the pin has
+        # been touched (True = override, False = explicit reset) the policy's effective config is
+        # the truth for session.info, and the inherited default is read from the profile config.
+        try:
+            frozen = json.loads(policy.config_json)
+            pins = frozen.get('session_pins') if isinstance(frozen.get('session_pins'), dict) else {}
+            if 'reasoning' in pins:
+                from hermes_constants import resolve_reasoning_config
+                resolved = resolve_reasoning_config(route_config, route_next_model or info['model'])
+                info.update(effort_fields(
+                    resolved, str(info.get('service_tier') or ''),
+                    route_next_model or info['model'], route_provider or info.get('provider'),
+                    route_base_url or info.get('base_url'), route_api_mode or info.get('api_mode'),
+                ))
+                override = resolved if pins.get('reasoning') is True else None
+        except Exception:
+            pass
     if agent is not None:
         try:
             view = next_turn_view(agent)
@@ -724,9 +749,9 @@ def local_session_info(authority, ref):
         from agent.reasoning_defaults import profile_reasoning_snapshot
         from gateway.session_reasoning_status import session_reasoning_fields
         info.update(session_reasoning_fields(
-            info, config=route_config, session_override=override, agent=agent,
+            info, config=profile_route_config or route_config, session_override=override, agent=agent,
         ))
-        info['reasoning_profile'] = profile_reasoning_snapshot(route_config)
+        info['reasoning_profile'] = profile_reasoning_snapshot(profile_route_config or route_config)
     except Exception:
         logger.debug("could not project reasoning defaults/persistent status", exc_info=True)
     return info
