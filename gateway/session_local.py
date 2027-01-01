@@ -682,7 +682,17 @@ def local_session_info(authority, ref):
             pins = frozen.get('session_pins') if isinstance(frozen.get('session_pins'), dict) else {}
             if 'reasoning' in pins:
                 from hermes_constants import resolve_reasoning_config
-                resolved = resolve_reasoning_config(route_config, route_next_model or info['model'])
+                if pins.get('reasoning') is True:
+                    # A session pin is the user's explicit choice on this session: it outranks
+                    # the profile and any saved route default, so read the pinned level itself
+                    # rather than re-running default resolution over the same config.
+                    from agent.reasoning_effort import parse_reasoning_effort
+                    raw_agent = route_config.get('agent') if isinstance(route_config.get('agent'), dict) else {}
+                    resolved = parse_reasoning_effort(raw_agent.get('reasoning_effort', ''))
+                    if resolved is None:
+                        resolved = resolve_reasoning_config(route_config, route_next_model or info['model'])
+                else:
+                    resolved = resolve_reasoning_config(route_config, route_next_model or info['model'])
                 info.update(effort_fields(
                     resolved, str(info.get('service_tier') or ''),
                     route_next_model or info['model'], route_provider or info.get('provider'),
