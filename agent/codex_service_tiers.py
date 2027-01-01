@@ -271,6 +271,29 @@ def persistent_offered(
     ) is not False
 
 
+def persistent_budget_for_route(
+    model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None,
+) -> dict[str, Any] | None:
+    """The catalog's ``persistent_turn_budget`` (validated) for an eligible route, or None.
+
+    This is the honest "available time budget" a cockpit can show before running: the catalog's
+    ``budget_seconds``/``refresh_interval_seconds`` only exist on the ChatGPT/Codex subscription
+    route. An API-key route (or an unreadable/stale catalog) returns None rather than inventing a
+    deadline; the UI says the budget is unavailable.
+    """
+    if not persistent_offered(model, provider=provider, base_url=base_url, access_token=access_token):
+        return None
+    from agent.codex_headers import CODEX_AUX_BASE_URL, is_official_codex_base_url
+    base = str(base_url or "").strip() or CODEX_AUX_BASE_URL
+    if not is_official_codex_base_url(base):
+        return None
+    token = _account_catalog_token(access_token)
+    if token is None:
+        return None
+    found = persistent_messages_for_model(token, base, str(model or ""))
+    return found[1] if found else None
+
+
 def daybreak_offered(model: Any, *, provider: Any = None, base_url: Any = None, access_token: Any = None) -> bool:
     """Whether the Daybreak switch is offered for ``model``: the ChatGPT/Codex subscription route, and
     this account's own Codex catalog lists ``daybreak_blue`` for the model. Unknown is False, so the

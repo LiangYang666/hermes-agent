@@ -33,7 +33,7 @@ async def test_effort_pick_applies_through_the_reasoning_mutation_and_returns_th
                        'other': 'auto'}
 
 
-def test_the_effort_picker_offers_default_only_while_no_level_is_set():
+def test_the_effort_picker_always_offers_explicit_return_to_inherited():
     from acp_adapter.gateway_session_meta import config_options
     from acp_adapter.modes import DEFAULT_MODE
 
@@ -42,9 +42,10 @@ def test_the_effort_picker_offers_default_only_while_no_level_is_set():
         option = next(o for o in config_options(None, {'reasoning_effort': level}, DEFAULT_MODE)
                       if o.category == 'thought_level')
         return option.current_value, [choice.value for choice in option.options]
-    # ``default`` (a reset) reads back as the profile's level: offering it would make the pick jump.
+    # ``default`` is the explicit "return to inherited" reset (issue #190): it is always offered,
+    # while the current value still reads back the profile's actual level.
     current, values = effort('medium')
-    assert current == 'medium' and 'default' not in values
+    assert current == 'medium' and 'default' in values and values[0] == 'default'
     current, values = effort('')
     assert current == 'default' and values[0] == 'default'
 
