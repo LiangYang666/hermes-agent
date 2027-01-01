@@ -87,34 +87,148 @@ def reasoning_choices() -> tuple[str, ...]:
     return ("default", "none", *VALID_REASONING_EFFORTS)
 
 
+def _choice_provider_model(model_id: str | None, default_provider: str | None) -> tuple[str, str]:
+    """``(provider, bare model)`` for an ACP picker id, without reading config for custom ids."""
+    from agent.reasoning_effort import model_selector_slug
+    from hermes_cli.models import parse_model_input
+    raw = str(model_id or "").strip()
+    try:
+        provider, model = parse_model_input(raw, str(default_provider or ""), custom_ids=set())
+    except Exception:
+        provider, model = str(default_provider or ""), ""
+    if not model:
+        model = model_selector_slug(raw)
+    return str(provider or default_provider or ""), str(model or model_selector_slug(raw))
+
+
+def _routed_levels(provider: str | None, model: str | None, info: dict) -> tuple[str, ...]:
+    """Levels the route advertises for a picker id (model first, provider ladder second)."""
+    from agent.reasoning_effort import (
+        OPENAI_COMPAT_WIRE_EFFORTS, model_selector_slug, offered_effort_levels,
+        route_offered_efforts, route_supported_efforts,
+    )
+    model_key = model_selector_slug(model)
+    levels = offered_effort_levels(provider, model_key, info.get("base_url"), info.get("api_mode"))
+    provider_key = (provider or "").strip().lower()
+    if provider_key in {"openai", "openai-api", "openai-codex"}:
+        supported = route_supported_efforts(provider_key, model_key, info.get("api_mode"), info.get("base_url"))
+        return tuple(v for v in levels if v in supported) or supported
+    route_levels = route_offered_efforts(provider_key, model_key)
+    if route_levels and route_levels != OPENAI_COMPAT_WIRE_EFFORTS:
+        return tuple(v for v in levels if v in route_levels) or route_levels
+    return tuple(levels)
+
+
+def _resolve_default_source(info: dict, model_id: str | None, provider: str, model: str) -> tuple[str | None, str]:
+    """Profile/model/route inherited effort and its source for one picker choice."""
+    from hermes_constants import resolve_reasoning_config_with_source
+    raw_snapshot = info.get("reasoning_profile")
+    snapshot = raw_snapshot if isinstance(raw_snapshot, dict) else {}
+    cfg = {
+        "agent": {
+            "reasoning_effort": snapshot.get("global", ""),
+            "reasoning_overrides": snapshot.get("overrides") if isinstance(snapshot.get("overrides"), dict) else {},
+        },
+        "model": {
+            "provider": provider or snapshot.get("provider", ""),
+            "base_url": info.get("base_url") or snapshot.get("baseUrl", ""),
+            "api_mode": info.get("api_mode") or snapshot.get("apiMode", ""),
+        },
+    }
+    if not model or not provider:
+        return None, "unresolved"
+    config, source = resolve_reasoning_config_with_source(
+        cfg, model, provider=provider,
+        base_url=info.get("base_url") or snapshot.get("baseUrl", ""),
+        api_mode=info.get("api_mode") or snapshot.get("apiMode", ""),
+        route_defaults=snapshot.get("routeDefaults"),
+    )
+    effort = None
+    if isinstance(config, dict):
+        effort = "none" if config.get("enabled") is False else (str(config.get("effort") or "").strip().lower() or None)
+    return effort, source
+
+
+def _persistent_meta(provider: str, model: str, info: dict) -> dict:
+    from agent.codex_service_tiers import persistent_budget_for_route
+    from agent.reasoning_effort import model_supports_persistent_reasoning, route_supports_persistent_reasoning
+    from hermes_cli.reasoning_persistent import persistent_available
+    base_url, api_mode = info.get("base_url"), info.get("api_mode")
+    model_ok = model_supports_persistent_reasoning(model)
+    route_ok = bool(provider) and route_supports_persistent_reasoning(provider, model, api_mode, base_url)
+    eligible = bool(model_ok and route_ok and persistent_available(provider, model, base_url, api_mode))
+    budget = persistent_budget_for_route(model, provider=provider, base_url=base_url) if eligible else None
+    return {
+        "eligible": eligible,
+        "modelSupported": bool(model_ok),
+        "routeSupported": bool(route_ok),
+        "state": "idle" if eligible else "unavailable",
+        "budgetSeconds": int(budget["budget_seconds"]) if budget and isinstance(budget.get("budget_seconds"), int) else None,
+        "refreshSeconds": int(budget["refresh_interval_seconds"]) if budget and isinstance(budget.get("refresh_interval_seconds"), int) else None,
+    }
+
+
 def config_options(models: SessionModelState | None, info: dict, mode_id: str) -> list:
     """Zed renders its composer pickers only from ``configOptions``: the edit mode, the model
-    (``set_session_model``'s picker ids) and the reasoning effort (``session.info``'s level)."""
-    def select(config_id, name, category, current, choices):
+    (``set_session_model``'s picker ids) and the reasoning effort (``session.info``'s level).
+
+    The reasoning option carries ``_meta.hermes.reasoning``: the resolved inherited default and its
+    source for the current route (plus a per-model catalog for the start page) and the Persistent
+    availability/runtime state. The client shows the source and never invents a default.
+    """
+    def select(config_id, name, category, current, choices, field_meta=None):
         return SessionConfigOptionSelect(id=config_id, name=name, category=category, type="select", current_value=current,
-                                         options=[SessionConfigSelectOption(value=v, name=n) for v, n in choices])
+                                         options=[SessionConfigSelectOption(value=v, name=n) for v, n in choices],
+                                         field_meta=field_meta)
     options = [select(EDIT_APPROVAL_POLICY_CONFIG_ID, "Edits", "mode", MODES[mode_id][0],
                       [(policy, name) for policy, name, _ in MODES.values()])]
     if models is not None:
         options.append(select("model", "Model", "model", models.current_model_id,
                               [(m.model_id, m.name) for m in models.available_models]))
-    # ``session.info`` reports the level in force, never ``default`` (a reset session reads the profile's), so
-    # ``default`` is offered only while no level is set: a pick never shows as another value than the one chosen.
-    from agent.reasoning_effort import offered_effort_levels, route_offered_efforts
+    # ``session.info`` reports the level in force. ``default`` is the explicit "return to inherited"
+    # reset and is always offered so a session override can be lifted without editing config.
     model_id = models.current_model_id if models is not None else info.get("model")
-    levels = offered_effort_levels(
-        info.get("provider"), model_id, info.get("base_url"), info.get("api_mode"),
-    )
-    # The fork's route ladder (DashScope families, etc.) narrows what upstream's menu offers:
-    # keep upstream's explicit-declaration and persistent filtering, then intersect with the
-    # route's advertised ladder when the fork knows one for this (provider, model).
-    from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS
-    route_levels = route_offered_efforts(info.get("provider"), model_id)
-    if route_levels and route_levels != OPENAI_COMPAT_WIRE_EFFORTS:
-        levels = tuple(v for v in levels if v in route_levels) or route_levels
-    effort = info.get("reasoning_effort") if info.get("reasoning_effort") in levels else "default"
-    options.append(select(REASONING_CONFIG_ID, "Reasoning effort", "thought_level", effort,
-                          [(v, v) for v in (levels if effort in levels else ("default", *levels))]))
+    sel_provider, sel_model = _choice_provider_model(model_id, info.get("provider"))
+    levels = _routed_levels(sel_provider, sel_model, info)
+    session_override = info.get("reasoning_session_override")
+    current = info.get("reasoning_effort") if info.get("reasoning_effort") in levels else "default"
+    if session_override in levels:
+        current = session_override
+    inherited, inherited_source = _resolve_default_source(info, model_id, sel_provider, sel_model)
+    same_route = models is None or model_id == models.current_model_id
+    source = "session" if (same_route and session_override in levels) else inherited_source
+    effective = info.get("reasoning_effort") if same_route else inherited
+    unresolved = bool(inherited_source == "unresolved" or not sel_model or not sel_provider)
+    persistent = info.get("persistent") if (same_route and isinstance(info.get("persistent"), dict)) else _persistent_meta(
+        sel_provider, sel_model, info)
+    catalog: dict[str, dict] = {}
+    if models is not None:
+        for m in models.available_models:
+            c_provider, c_model = _choice_provider_model(m.model_id, info.get("provider"))
+            c_inherited, c_source = _resolve_default_source(info, m.model_id, c_provider, c_model)
+            c_persistent = info.get("persistent") if (
+                m.model_id == model_id and isinstance(info.get("persistent"), dict)) else _persistent_meta(
+                    c_provider, c_model, info)
+            catalog[m.model_id] = {
+                "provider": c_provider, "model": c_model,
+                "baseUrl": info.get("base_url") or "", "apiMode": info.get("api_mode") or "",
+                "options": ["default", *_routed_levels(c_provider, c_model, info)],
+                "inherited": c_inherited, "inheritedSource": c_source,
+                "unresolved": bool(c_source == "unresolved" or not c_model or not c_provider),
+                "persistent": c_persistent,
+            }
+    meta = {"hermes": {"reasoning": {
+        "provider": sel_provider, "model": sel_model,
+        "baseUrl": info.get("base_url") or "", "apiMode": info.get("api_mode") or "",
+        "inherited": inherited, "inheritedSource": inherited_source,
+        "sessionOverride": session_override if same_route else None,
+        "effective": effective, "effectiveWire": info.get("reasoning_effort_wire") if same_route else None,
+        "source": source, "unresolved": unresolved,
+        "persistent": persistent, "models": catalog,
+    }}}
+    default_label = f"Inherit ({inherited or 'profile default'})" if inherited else "Inherit (profile default)"
+    options.append(select(REASONING_CONFIG_ID, "Reasoning effort", "thought_level", current,
+                          [("default", default_label), *((v, v) for v in levels)], field_meta=meta))
     # The session's context budget: a ``model.context_length`` pin frozen into THIS session's policy
     # (gateway/session_mutation_policy.py), so a slot's cap never rewrites the profile's own pin.
     # Advertised as a select because ACP has no number field; a value outside the presets still

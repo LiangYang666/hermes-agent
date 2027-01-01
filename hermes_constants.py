@@ -1545,22 +1545,64 @@ def resolve_per_model_provider_routing(model: str, models: dict | None) -> dict:
     return {}
 
 
-def resolve_reasoning_config(cfg: dict | None, model: str = "") -> dict | None:
-    """Effective reasoning config for *model*: per-model override, then global ``agent.reasoning_effort``.
+def resolve_reasoning_config_with_source(
+    cfg: dict | None,
+    model: str = "",
+    *,
+    provider: str | None = None,
+    base_url: str | None = None,
+    api_mode: str | None = None,
+    home: str | None = None,
+    route_defaults: list | None = None,
+) -> tuple[dict | None, str]:
+    """Effective reasoning config for *model* plus where it came from.
 
-    Single chokepoint for every surface (CLI, gateway, TUI, cron, ``/model``, fallback activation).
+    Precedence: hand-authored per-model ``agent.reasoning_overrides`` → cockpit-saved
+    route-scoped default (``reasoning-model-defaults.json``) → global ``agent.reasoning_effort``.
+    Sources: ``override``, ``model-default``, ``profile``, ``unset``. A route argument omitted by
+    the caller falls back to the profile's model block; a saved default that names an endpoint is
+    never matched by an unknown endpoint (see ``agent.reasoning_defaults``).
     """
     cfg = cfg if isinstance(cfg, dict) else {}
-    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    raw_agent, raw_model = cfg.get("agent"), cfg.get("model")
+    agent_cfg = raw_agent if isinstance(raw_agent, dict) else {}
+    model_cfg = raw_model if isinstance(raw_model, dict) else {}
 
     if not model:
-        model_cfg = cfg.get("model")
-        if isinstance(model_cfg, dict):
-            model_cfg = model_cfg.get("default") or model_cfg.get("model") or ""
-        model = model_cfg.strip() if isinstance(model_cfg, str) else ""
+        fallback_model = model_cfg.get("default") or model_cfg.get("model") or ""
+        model = fallback_model.strip() if isinstance(fallback_model, str) else ""
     per_model = resolve_per_model_reasoning_effort(model, agent_cfg.get("reasoning_overrides") or {})
+    if per_model is None and model:
+        # A picker id may carry a known provider prefix with a colon
+        # (``openai-codex:gpt-6.3-astra``); the hand-authored override map is keyed by model.
+        try:
+            from agent.reasoning_effort import model_selector_slug
+            slug = model_selector_slug(model)
+            if slug and slug != model:
+                per_model = resolve_per_model_reasoning_effort(slug, agent_cfg.get("reasoning_overrides") or {})
+        except Exception:
+            pass
     if per_model is not None:
-        return per_model
+        return per_model, "override"
+
+    route_provider = provider if provider is not None else (model_cfg.get("provider") or "")
+    route_url = base_url if base_url is not None else (model_cfg.get("base_url") or "")
+    route_mode = api_mode if api_mode is not None else (model_cfg.get("api_mode") or "")
+    if model:
+        try:
+            from agent.reasoning_defaults import lookup_route_default
+            entry = lookup_route_default(
+                model, provider=route_provider, base_url=route_url, api_mode=route_mode,
+                home=home, entries=route_defaults,
+            )
+        except Exception:  # an unreadable defaults file must never break a chat
+            import logging
+            logging.getLogger(__name__).debug("route reasoning default lookup failed for %s", model, exc_info=True)
+            entry = None
+        if entry is not None:
+            saved = parse_reasoning_effort(entry.get("effort"))
+            if saved is not None:
+                return saved, "model-default"
 
     # Keep the raw value: ``or ""`` would turn a YAML False into "" and silently re-enable thinking.
     effort = agent_cfg.get("reasoning_effort", "")
@@ -1568,7 +1610,15 @@ def resolve_reasoning_config(cfg: dict | None, model: str = "") -> dict | None:
     if effort and str(effort).strip() and result is None:
         import logging
         logging.getLogger(__name__).warning("Unknown reasoning_effort '%s', using default (medium)", effort)
-    return result
+    return result, ("profile" if result is not None else "unset")
+
+
+def resolve_reasoning_config(cfg: dict | None, model: str = "", **route) -> dict | None:
+    """Effective reasoning config for *model*: per-model override, saved route default, then global
+    ``agent.reasoning_effort``. Single chokepoint for every surface (CLI, gateway, TUI, cron,
+    ``/model``, fallback activation). Optional keyword route fields are forwarded to
+    :func:`resolve_reasoning_config_with_source`."""
+    return resolve_reasoning_config_with_source(cfg, model, **route)[0]
 
 
 def is_termux() -> bool:

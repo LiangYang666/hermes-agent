@@ -653,6 +653,33 @@ def local_session_info(authority, ref):
     info.update(_resolve_session_effort_fields(
         authority, live, agent, policy, model=info['model'], reasoning_override=override,
     ))
+    # Route identity for the reasoning source/default projection: the same effective config the
+    # effort fields read, so a saved per-model/route default matches the wire that actually runs.
+    route_config: dict = {}
+    route_provider, route_base_url, route_api_mode = '', '', ''
+    if policy is not None:
+        try:
+            route_config, _next_model = policy.effective(authority, secrets=False)
+            route_block = route_config.get('model') if isinstance(route_config.get('model'), dict) else {}
+            route_provider = str(route_block.get('provider') or '')
+            route_base_url = str(route_block.get('base_url') or '')
+            route_api_mode = str(route_block.get('api_mode') or '')
+        except Exception:
+            route_config = {}
+    if agent is not None:
+        try:
+            view = next_turn_view(agent)
+            route_provider = route_provider or str(getattr(view, 'provider', '') or '')
+            route_base_url = route_base_url or str(getattr(view, 'base_url', '') or '')
+            route_api_mode = route_api_mode or str(getattr(view, 'api_mode', '') or '')
+        except Exception:
+            pass
+    if route_base_url:
+        info.setdefault('base_url', route_base_url)
+    if route_api_mode and not info.get('api_mode'):
+        info['api_mode'] = route_api_mode
+    if route_provider and not info.get('provider'):
+        info['provider'] = route_provider
     from gateway.session_state import SERVICE_TIER_UNSET
     pin = state.conversation.service_tier_override if state is not None else SERVICE_TIER_UNSET
     if pin is not SERVICE_TIER_UNSET:  # a session /fast is the next turn's tier, over the agent's or policy's
@@ -693,6 +720,15 @@ def local_session_info(authority, ref):
             pin = None
         if isinstance(pin, int) and pin > 0:
             info['context_length'] = pin
+    try:
+        from agent.reasoning_defaults import profile_reasoning_snapshot
+        from gateway.session_reasoning_status import session_reasoning_fields
+        info.update(session_reasoning_fields(
+            info, config=route_config, session_override=override, agent=agent,
+        ))
+        info['reasoning_profile'] = profile_reasoning_snapshot(route_config)
+    except Exception:
+        logger.debug("could not project reasoning defaults/persistent status", exc_info=True)
     return info
 
 
