@@ -681,12 +681,11 @@ def local_session_info(authority, ref):
             frozen = json.loads(policy.config_json)
             pins = frozen.get('session_pins') if isinstance(frozen.get('session_pins'), dict) else {}
             if 'reasoning' in pins:
-                from hermes_constants import resolve_reasoning_config
+                from hermes_constants import parse_reasoning_effort, resolve_reasoning_config
                 if pins.get('reasoning') is True:
                     # A session pin is the user's explicit choice on this session: it outranks
                     # the profile and any saved route default, so read the pinned level itself
                     # rather than re-running default resolution over the same config.
-                    from agent.reasoning_effort import parse_reasoning_effort
                     raw_agent = route_config.get('agent') if isinstance(route_config.get('agent'), dict) else {}
                     resolved = parse_reasoning_effort(raw_agent.get('reasoning_effort', ''))
                     if resolved is None:
