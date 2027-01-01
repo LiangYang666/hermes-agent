@@ -28,7 +28,7 @@ def client_supports_form_elicitation(initialize_params: Any) -> bool:
     return False
 
 
-def build_clarify_elicitation(session_id: str, prompt: dict) -> dict[str, Any]:
+def build_clarify_elicitation(session_id: str, prompt: dict, *, timeout_s: int | None = None) -> dict[str, Any]:
     choices = list(prompt.get("choices") or [])
     schema: dict[str, Any] = {"type": "string"}
     if choices:
@@ -37,11 +37,12 @@ def build_clarify_elicitation(session_id: str, prompt: dict) -> dict[str, Any]:
             schema = {"type": "array", "items": schema}
     request = {"sessionId": session_id, "mode": "form", "message": prompt["question"],
                "requestedSchema": {"type": "object", "properties": {"answer": schema}, "required": ["answer"]}}
-    # The gateway's clarify window (config `clarify_timeout`, default 90s) is the real deadline.
-    # Pass it so an editor's question card expires when the agent has already moved on instead of
-    # offering an answer that clarify.respond can no longer accept.
-    if prompt.get("timeout_s"):
-        request["_meta"] = {"hermes": {"timeoutS": prompt["timeout_s"]}}
+    # The gateway's clarify window (config `agent.clarify_timeout`, default 90s) is the real
+    # deadline. Pass it so an editor's question card expires when the agent has already moved on
+    # instead of offering an answer that clarify.respond can no longer accept.
+    deadline = timeout_s if timeout_s is not None else prompt.get("timeout_s")
+    if deadline:
+        request["_meta"] = {"hermes": {"timeoutS": deadline}}
     return request
 
 

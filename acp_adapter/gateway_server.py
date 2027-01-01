@@ -1919,8 +1919,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         editor_id = self._editor_id(session_id)
         try:
             if self._form_elicitation:
+                timeout_s = prompt.get("timeout_s")
+                if timeout_s is None:
+                    from approval.clarify_gateway import get_clarify_timeout
+                    seconds = int(get_clarify_timeout())
+                    timeout_s = seconds if seconds > 0 else None
                 answer = elicited_answer(await self._conn._conn.send_request(
-                    ELICITATION_METHOD, build_clarify_elicitation(editor_id, prompt)))
+                    ELICITATION_METHOD, build_clarify_elicitation(editor_id, prompt, timeout_s=timeout_s)))
             else:
                 tool_call, options, answers = build_clarify_permission(prompt)
                 response = await self._ask_card(editor_id, tool_call, options)
