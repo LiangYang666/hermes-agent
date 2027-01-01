@@ -1771,7 +1771,14 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         ``current_mode_update``), so a mode, model, effort or tier change from another surface resends
         the full list. A partial ``session.info`` keeps what it omits."""
         from acp_adapter.gateway_session_meta import current_mode, model_state, session_config_options
-        fields = ("model", "provider", "reasoning_effort", "service_tier")
+        fields = (
+            "model", "provider", "reasoning_effort", "service_tier", "base_url", "api_mode",
+            # Issue #190: the reasoning picker meta is rebuilt from these fields; an event's
+            # partial projection must carry them or every pick repaints as "unresolved".
+            "reasoning_default", "reasoning_default_source", "reasoning_session_override",
+            "reasoning_source", "reasoning_effective", "reasoning_effective_wire",
+            "reasoning_unresolved", "reasoning_profile", "persistent",
+        )
         if not any(key in payload for key in (*fields, "edit_approval_policy")):
             return
         seen = self._configs.get(sid)
