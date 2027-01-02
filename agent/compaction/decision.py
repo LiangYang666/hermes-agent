@@ -6,10 +6,12 @@ explicit native checkpoint, or does it need the local summarizer? The decision d
 current route, model window, the request's output reserve, and the request's token pressure; no
 caller keeps its own static threshold gap.
 
-Output-reserve semantics are shared with the send-side admission gate
-(``conversation_compression_deadline.configured_output_reserve``): an explicit cap reserves that
-many tokens; an uncapped native route reserves 0 (the server owns compaction and the transport
-never injects a cap); only an uncapped non-native route keeps the conservative "unknown" verdict.
+Output-reserve semantics: an explicit cap reserves that many tokens; an uncapped native route
+reserves 0 (the server owns compaction and the transport never injects a cap); an uncapped
+non-native route keeps the conservative "unknown" verdict in the decision. The send-side
+admission gate (``conversation_compression_deadline.configured_output_reserve``) intentionally
+keeps the historical uncapped -> 0 rule so the per-turn compaction pause guard still admits
+requests that fit the window.
 """
 
 from __future__ import annotations

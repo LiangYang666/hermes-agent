@@ -74,6 +74,11 @@ ATTEMPT_FIELDS = (
 _CANCELLED_FAILURE_CLASSES = frozenset({
     "commit_fence_cancelled", "stall_interrupted", "session_ownership_lost",
 })
+# Aborts that mean "compaction deliberately did nothing / was superseded", not a failure the
+# user should be told to retry. Keep the status channel quiet for a new run on these.
+_DELIBERATE_ABORT_CLASSES = frozenset({
+    "would_grow", "no_progress", "empty_transcript", "attempt_superseded", "snapshot_stale",
+})
 
 
 def _closed_status(value: Any) -> Optional[str]:
@@ -363,6 +368,8 @@ def _attempt_terminal(record: dict[str, Any]) -> tuple[str, bool, Optional[bool]
         failure in _CANCELLED_FAILURE_CLASSES or "cancel" in (failure or "") or "interrupt" in (failure or "")
     ):
         return "cancelled", False, retryable
+    if commit_status == "aborted" and failure in _DELIBERATE_ABORT_CLASSES:
+        return "skipped", False, False
     return "failed", False, retryable
 
 
@@ -391,10 +398,14 @@ def record_attempt(agent: Any, record: dict[str, Any], *, emit: bool = True) -> 
             return run.payload(run.phase or "waiting")
         if not emit or not callable(getattr(agent, "status_callback", None)):
             return None
+        phase, _adopted, retryable = _attempt_terminal(record)
+        if phase == "skipped":
+            # Deliberate non-commit (would_grow/no_progress/superseded/stale snapshot): nothing
+            # actionable happened, so do not emit a failure frame inviting a retry.
+            return None
         run = begin(agent, method=_status_method_for(record), emit=False)
         run.attempt_id = attempt_id or run.attempt_id
         run.apply_attempt(record)
-        phase, _adopted, retryable = _attempt_terminal(record)
         if phase == "completed":
             return run.completed(retained="turn")
         if phase == "cancelled":
