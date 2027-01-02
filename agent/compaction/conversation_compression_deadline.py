@@ -81,20 +81,25 @@ def request_exceeds_model_window(agent: Any, request_tokens: Any) -> Optional[bo
     return request_tokens > window
 
 
-def configured_output_reserve(agent: Any) -> int:
-    """Output tokens the agent's configured cap reserves in the window (``0`` when uncapped)."""
-    raw_max = agent.max_tokens
-    if not isinstance(raw_max, int) or isinstance(raw_max, bool) or raw_max <= 0:
-        return 0
-    return raw_max
+def configured_output_reserve(agent: Any) -> Optional[int]:
+    """Output tokens reserved in the window, using the decision's tri-state semantics (#192 P1).
+
+    Explicit cap -> that many tokens; uncapped native route -> ``0`` (no reserve, server owns
+    compaction); uncapped non-native route -> ``None`` (unknown, conservative).
+    """
+    from agent.compaction.decision import effective_output_reserve
+    return effective_output_reserve(agent)
 
 
 def request_fits_with_output_reserve(agent: Any, request_tokens: Any) -> bool:
-    """Whether a ~``request_tokens`` request plus the configured output cap fits the model window.
-    The admission test for sending without an elective compaction; unknown or negative is not a fit."""
+    """Whether a ~``request_tokens`` request plus the configured output reserve fits the window.
+    The admission test for sending without an elective compaction; unknown reserve is not a fit."""
     if isinstance(request_tokens, bool) or not isinstance(request_tokens, int) or request_tokens < 0:
         return False
-    return request_exceeds_model_window(agent, request_tokens + configured_output_reserve(agent)) is False
+    reserve = configured_output_reserve(agent)
+    if reserve is None:
+        return False
+    return request_exceeds_model_window(agent, request_tokens + reserve) is False
 
 
 def resolve_context_compression_hard_ceiling(compression_cfg: Optional[dict] = None) -> float:

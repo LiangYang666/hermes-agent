@@ -3,8 +3,13 @@
 Every compaction entrypoint (post-tool, pre-request, dispatch wrapper) asks this module the
 same question: may the next request go out with native context management, must it use an
 explicit native checkpoint, or does it need the local summarizer? The decision depends on the
-current route, model window, the request's output reserve (an unknown reserve is NEVER zero),
-and the request's token pressure; no caller keeps its own static threshold gap.
+current route, model window, the request's output reserve, and the request's token pressure; no
+caller keeps its own static threshold gap.
+
+Output-reserve semantics are shared with the send-side admission gate
+(``conversation_compression_deadline.configured_output_reserve``): an explicit cap reserves that
+many tokens; an uncapped native route reserves 0 (the server owns compaction and the transport
+never injects a cap); only an uncapped non-native route keeps the conservative "unknown" verdict.
 """
 
 from __future__ import annotations
@@ -85,14 +90,29 @@ def explicit_checkpoint_supported(agent: Any) -> bool:
     return callable(getattr(responses_api, "create", None))
 
 
-def effective_output_reserve(agent: Any) -> Optional[int]:
-    """Configured output cap for this request; None means unknown (never treat as 0)."""
+def configured_output_cap(agent: Any) -> Optional[int]:
+    """Explicit output cap configured for this request, or None when uncapped."""
     for source in (getattr(agent, "max_tokens", None),
                    getattr(getattr(agent, "context_compressor", None), "max_tokens", None)):
         value = _positive_int(source)
         if value is not None:
             return value
     return None
+
+
+def resolve_output_reserve(agent: Any, *, native_route: bool) -> Optional[int]:
+    """Tri-state reserve: explicit cap, 0 on an uncapped native route, else None (unknown)."""
+    cap = configured_output_cap(agent)
+    if cap is not None:
+        return cap
+    return 0 if native_route else None
+
+
+def effective_output_reserve(agent: Any, *, native_route: Optional[bool] = None) -> Optional[int]:
+    """Output reserve for this request; None means unknown (conservative, non-native uncapped)."""
+    if native_route is None:
+        native_route = bool(_native_payload(agent))
+    return resolve_output_reserve(agent, native_route=bool(native_route))
 
 
 def model_window(agent: Any) -> Optional[int]:
@@ -148,11 +168,13 @@ def decide_compaction(
     with bounded tool results does) > local summary.
     """
     pressure = current_pressure(agent, messages, pressure_tokens)
-    reserve = effective_output_reserve(agent)
     window = model_window(agent)
-    if not allow_native or not _native_payload(agent):
+    native_available = bool(allow_native and _native_payload(agent))
+    reserve = resolve_output_reserve(agent, native_route=native_available)
+    if not native_available:
         return CompactionDecision(METHOD_LOCAL_SUMMARY, REASON_UNSUPPORTED, pressure, reserve, window)
     if reserve is None:
+        # Defensive: a native route with no explicit cap reserves 0 (uncapped), never unknown.
         return CompactionDecision(METHOD_LOCAL_SUMMARY, REASON_UNKNOWN_RESERVE, pressure, reserve, window)
     if window is None:
         return CompactionDecision(METHOD_LOCAL_SUMMARY, REASON_UNKNOWN_WINDOW, pressure, reserve, window)

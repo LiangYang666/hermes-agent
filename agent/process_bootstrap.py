@@ -298,7 +298,8 @@ def close_shared_transports() -> int:
     return len(transports)
 
 
-def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True) -> Optional[Any]:
+def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False, verify: Any = True,
+                                shared: bool = True) -> Optional[Any]:
     """httpx client for OpenAI SDK calls with env-only proxy policy (None on failure).
 
     Explicit no-proxy mounts disable httpx's ``trust_env`` path so macOS system
@@ -313,6 +314,8 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
     ``HTTPTransport`` through a ``_SharedTransport`` view, so N delegated children share one
     connection pool + SSL context. Async clients are never shared: an httpcore async pool is
     bound to the event loop that first used it. Proxy-backed clients keep httpx's own transport.
+    ``shared=False`` (a retry that must not touch a sibling's pool) builds an ordinary
+    private ``HTTPTransport`` per client instead.
 
     See #12952, #54049.
     See #10933.
@@ -348,7 +351,7 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
 
             if async_mode:
                 mounts = {"http://": _build_direct(), "https://": _build_direct()}
-            else:
+            elif shared:
                 key = _shared_transport_key(base_url, verify, proxy)
                 view_cls = _shared_transport_cls()
                 mounts = {
@@ -357,6 +360,10 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
                 }
                 # Default transport = the https view; otherwise httpx builds a third, never-used
                 # direct transport (pool + SSL context) per client.
+                return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts)
+            else:
+                # Retry/private client: its own HTTPTransport pool, no shared wrapper.
+                mounts = {"http://": _build_direct(), "https://": _build_direct()}
                 return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts)
         return client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify)
     except Exception:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Dict, List, Literal, Optional
 from urllib.parse import urlsplit
 
@@ -601,6 +602,60 @@ def _build_compacted_messages(
     return compacted
 
 
+def _build_private_retry_client(agent: Any) -> Optional[Any]:
+    """A fresh Responses client with its own connection pool and ``max_retries=0``.
+
+    Retry isolation: ``build_keepalive_http_client(..., shared=False)`` mounts an ordinary
+    ``HTTPTransport`` instead of the process-shared pool, and SDK retries stay off so the
+    bounded policy in ``native_retry`` is the only retry loop.
+    """
+    try:
+        kwargs = dict(getattr(agent, "_client_kwargs", None) or {})
+        if not kwargs:
+            base_url_raw = getattr(agent, "base_url", None)
+            if not base_url_raw:
+                return None
+            kwargs = {
+                "api_key": getattr(agent, "api_key", None) or "unused",
+                "base_url": str(base_url_raw),
+            }
+        base_url = str(kwargs.get("base_url") or getattr(agent, "base_url", "") or "")
+        for key in ("http_client", "ssl_ca_cert", "ssl_verify"):
+            kwargs.pop(key, None)
+        kwargs["max_retries"] = 0
+        try:
+            from agent.process_bootstrap import build_keepalive_http_client
+            from agent.ssl_verify import resolve_httpx_verify
+
+            http_client = build_keepalive_http_client(
+                base_url, verify=resolve_httpx_verify(base_url=base_url), shared=False,
+            )
+            if http_client is not None:
+                kwargs["http_client"] = http_client
+        except Exception:
+            logger.debug("Native compaction retry client: private http client unavailable", exc_info=True)
+        try:
+            from agent.codex_headers import apply_required_codex_headers
+
+            apply_required_codex_headers(
+                kwargs, access_token=str(kwargs.get("api_key") or ""), base_url=base_url,
+            )
+        except Exception:
+            logger.debug("Native compaction retry client: codex headers unavailable", exc_info=True)
+        from agent import process_bootstrap
+
+        client = process_bootstrap.OpenAI(**kwargs)
+        try:
+            from agent.served_model import install_llm_response_hook
+
+            return install_llm_response_hook(client)
+        except Exception:
+            return client
+    except Exception:
+        logger.warning("Native compaction retry client build failed; falling back to local summarizer", exc_info=True)
+        return None
+
+
 def _run_native_compaction_request(
     agent: Any,
     messages: list[dict[str, Any]],
@@ -610,7 +665,13 @@ def _run_native_compaction_request(
     check_stale: Optional[Callable[[Any], None]] = None,
     bound_large_tool_results: bool = False,
 ) -> Optional[list[dict[str, Any]]]:
-    """Send one Responses ``compaction_trigger`` request and adopt the returned checkpoint."""
+    """Send one Responses ``compaction_trigger`` request and adopt the returned checkpoint.
+
+    Transient transport errors and 429/5xx are retried with bounded backoff on a private
+    connection pool inside the single request budget; auth/parameter errors fall back
+    immediately, cancellation stops without retry or fallback, and the checkpoint is committed
+    only once after every attempt has settled.
+    """
     if not messages or route is None:
         return None
 
@@ -620,9 +681,12 @@ def _run_native_compaction_request(
         AuxiliaryExplicitCancellation,
         _close_quietly,
         _CodexStreamGuard,
+        _get_task_no_progress_timeout,
     )
+    from agent.compaction import native_retry
 
     guard: Optional[_CodexStreamGuard] = None
+    retry_client: Optional[Any] = None
     done = threading.Event()
     watcher: Optional[threading.Thread] = None
     try:
@@ -676,10 +740,22 @@ def _run_native_compaction_request(
         )
         issuer_model = _wire_model_identity(resp_kwargs.get("model") or agent.model)
         total_timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else None
-        # Pass client=None so a timeout closes only this attempt's stream, never agent.client.
-        guard = _CodexStreamGuard(None, total_timeout)
-        if guard.cancel_requested():
-            raise AuxiliaryExplicitCancellation()
+        deadline = (time.monotonic() + total_timeout) if total_timeout else None
+        # Per-task override (auxiliary.<task>.no_progress_timeout), defaulting to the native
+        # checkpoint's own 180s window; the guard clamps it to the remaining total budget.
+        configured_no_progress = _get_task_no_progress_timeout("compression")
+        if isinstance(configured_no_progress, (int, float)) and configured_no_progress > 0:
+            no_progress_timeout = float(configured_no_progress)
+        else:
+            no_progress_timeout = float(native_retry.NATIVE_NO_PROGRESS_SECONDS)
+
+        def _remaining_budget() -> Optional[float]:
+            if deadline is None:
+                return None
+            return max(0.0, deadline - time.monotonic())
+
+        def _cancel_requested() -> bool:
+            return bool(guard is not None and guard.cancel_requested())
 
         def _watch_cancel() -> None:
             while not done.wait(0.05):
@@ -689,41 +765,108 @@ def _run_native_compaction_request(
 
         watcher = spawn_context_thread(_watch_cancel, name="native-manual-compaction-cancel", daemon=True)
         watcher.start()
-        guard.start()
-        stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})
-        event_stream = agent.client.responses.create(**stream_kwargs)
-        guard.adopt_stream(event_stream)
-        if guard.cancel_requested():
-            guard.close_attempt_stream("late cancelled native manual compaction stream close failed")
-            raise AuxiliaryExplicitCancellation()
-        saw_completed = False
 
-        def _on_event(ev: Any) -> None:
-            nonlocal saw_completed
-            ev_type = getattr(ev, "type", None) or (ev.get("type") if isinstance(ev, dict) else None)
-            if ev_type == "response.completed":
-                saw_completed = True
-            if guard is not None:
-                guard.on_event(ev)
-
-        try:
-            if hasattr(event_stream, "output"):
-                final_response = event_stream
-                saw_completed = True
-            else:
-                final_response = _consume_codex_event_stream(
-                    event_stream, model=str(issuer_model or agent.model), on_event=_on_event,
+        final_response = None
+        last_exc: Optional[BaseException] = None
+        attempt = 0
+        while True:
+            remaining = _remaining_budget()
+            if remaining is not None and remaining <= 0:
+                if last_exc is not None:
+                    raise last_exc
+                logger.warning(
+                    "Native manual compaction budget exhausted before request; falling back to local summarizer",
                 )
-        finally:
-            guard.release_stream(event_stream)
-            _close_quietly(event_stream, "native manual compaction stream close failed")
-        if guard.cancel_requested():
+                return None
+            # Pass client=None so a timeout closes only this attempt's stream, never agent.client.
+            attempt_guard = _CodexStreamGuard(None, remaining, no_progress_timeout=no_progress_timeout)
+            guard = attempt_guard
+            if attempt_guard.cancel_requested():
+                raise AuxiliaryExplicitCancellation()
+            attempt_guard.start()
+            try:
+                stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})
+                if attempt == 0:
+                    active_client = agent.client
+                else:
+                    active_client = retry_client
+                    if active_client is None:
+                        return None
+                event_stream = active_client.responses.create(**stream_kwargs)
+                attempt_guard.adopt_stream(event_stream)
+                if attempt_guard.cancel_requested():
+                    attempt_guard.close_attempt_stream(
+                        "late cancelled native manual compaction stream close failed",
+                    )
+                    raise AuxiliaryExplicitCancellation()
+                saw_completed = False
+
+                def _on_event(ev: Any) -> None:
+                    nonlocal saw_completed
+                    ev_type = getattr(ev, "type", None) or (ev.get("type") if isinstance(ev, dict) else None)
+                    if ev_type == "response.completed":
+                        saw_completed = True
+                    attempt_guard.on_event(ev)
+
+                try:
+                    if hasattr(event_stream, "output"):
+                        final_response = event_stream
+                        saw_completed = True
+                    else:
+                        final_response = _consume_codex_event_stream(
+                            event_stream, model=str(issuer_model or agent.model), on_event=_on_event,
+                        )
+                finally:
+                    attempt_guard.release_stream(event_stream)
+                    _close_quietly(event_stream, "native manual compaction stream close failed")
+                if attempt_guard.cancel_requested():
+                    raise AuxiliaryExplicitCancellation()
+                if not saw_completed:
+                    logger.warning(
+                        "Native manual compaction stream ended before response.completed; falling back to local summarizer",
+                    )
+                    return None
+                break
+            except AuxiliaryExplicitCancellation:
+                raise
+            except Exception as exc:
+                attempt_guard.finish()
+                if _cancel_requested():
+                    raise AuxiliaryExplicitCancellation() from exc
+                last_exc = exc
+                retries_used = attempt
+                if native_retry.classify_failure(exc) != "retry" or retries_used >= len(native_retry.NATIVE_RETRY_BACKOFFS):
+                    logger.warning(
+                        "Native manual compaction via compaction_trigger failed (%s: %s); falling back to local summarizer",
+                        type(exc).__name__, exc, exc_info=True,
+                    )
+                    return None
+                delay = native_retry.retry_delay(exc, retries_used)
+                remaining_now = _remaining_budget()
+                if remaining_now is not None and delay >= remaining_now:
+                    logger.warning(
+                        "Native manual compaction retry skipped (no budget left); falling back to local summarizer",
+                    )
+                    return None
+                if native_retry.interruptible_backoff(attempt_guard, delay):
+                    raise AuxiliaryExplicitCancellation()
+                if _cancel_requested():
+                    raise AuxiliaryExplicitCancellation()
+                if retry_client is None:
+                    retry_client = _build_private_retry_client(agent)
+                    if retry_client is None:
+                        return None
+                attempt += 1
+                logger.warning(
+                    "Native manual compaction transient failure (%s: %s); retrying on a private pool "
+                    "(retry %d/%d after %.1fs)",
+                    type(exc).__name__, exc, attempt, len(native_retry.NATIVE_RETRY_BACKOFFS), delay,
+                )
+                continue
+            finally:
+                attempt_guard.finish()
+        if guard is not None and guard.cancel_requested():
             raise AuxiliaryExplicitCancellation()
-        if not saw_completed:
-            logger.warning(
-                "Native manual compaction stream ended before response.completed; falling back to local summarizer",
-            )
-            return None
         compaction_items = _extract_compaction_items(
             final_response, issuer_kind=issuer_kind, issuer_model=issuer_model,
         )
@@ -765,6 +908,11 @@ def _run_native_compaction_request(
             guard.finish()
         if watcher is not None:
             watcher.join(timeout=0.5)
+        if retry_client is not None:
+            try:
+                retry_client.close()
+            except Exception:
+                logger.debug("Native compaction retry client close failed", exc_info=True)
 
 
 def try_native_manual_compaction(

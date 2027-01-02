@@ -159,14 +159,23 @@ def test_preflight_native_safe_does_not_start_local_summary():
     assert v.action == "fallthrough"
 
 
-def test_unknown_output_reserve_is_not_zero_and_falls_back_to_local():
-    """Control: with no proven output cap (unknown is not zero) native priority must not fire;
-    the existing local summary path still runs."""
+def test_uncapped_native_route_is_inline_native_and_non_native_still_falls_back():
+    """#192 P1: uncapped on a native route reserves 0 (server owns compaction); an uncapped
+    non-native route still takes the conservative local fallback."""
     agent = _native_route_agent(reserve=None)
     agent.context_compressor.max_tokens = None
-    _post_tool(agent, _messages())
-    assert agent._compress_context.call_count == 1, (
-        "unknown output reserve must be treated conservatively (local fallback), never as 0"
+    verdict = _post_tool(agent, _messages())
+    assert agent._compress_context.call_count == 0, (
+        "an uncapped native-capable route must go inline_native (reserve=0), not local summary"
+    )
+    assert verdict.compression_attempts == 0
+
+    non_native = _native_route_agent(reserve=None)
+    non_native.context_compressor.max_tokens = None
+    non_native.codex_responses_native_compaction = False
+    _post_tool(non_native, _messages())
+    assert non_native._compress_context.call_count == 1, (
+        "an uncapped non-native route must keep the conservative local fallback"
     )
 
 
