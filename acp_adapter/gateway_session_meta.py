@@ -44,11 +44,77 @@ COMMANDS: dict[str, tuple[str, str | None]] = {
 }
 
 
-def available_commands_update() -> AvailableCommandsUpdate:
-    return AvailableCommandsUpdate(session_update="available_commands_update", available_commands=[
+def skill_commands_from_catalog(payload: object) -> dict[str, dict[str, object]]:
+    """Installed skill commands from the gateway's ``commands.catalog`` payload.
+
+    The catalog already binds discovery to the calling session's profile and workspace; this keeps
+    the same set the Desktop/CLI palette offers. Descriptions live in ``pairs`` while ranking data
+    lives under ``skills``. A malformed payload degrades to no skills, never a broken attach.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    raw_skills = payload.get("skills")
+    if not isinstance(raw_skills, dict) or not raw_skills:
+        return {}
+    descriptions: dict[str, str] = {}
+    pairs = payload.get("pairs")
+    if isinstance(pairs, list):
+        for row in pairs:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                key = str(row[0]).strip().lower()
+                if key:
+                    descriptions[key] = str(row[1] or "Skill")
+    skills: dict[str, dict[str, object]] = {}
+    for raw_key, raw_meta in raw_skills.items():
+        key = str(raw_key).strip().lower()
+        if not key.startswith("/"):
+            key = f"/{key}"
+        slug = key[1:]
+        if not slug or "/" in slug:
+            continue
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        origin = str(meta.get("origin") or "local")
+        usage = meta.get("usage")
+        usage = usage if isinstance(usage, int) and not isinstance(usage, bool) and usage >= 0 else 0
+        skills[key] = {
+            "name": slug,
+            "description": descriptions.get(key, "Skill"),
+            "origin": origin,
+            "usage": usage,
+        }
+    return skills
+
+
+def available_commands_update(skills: dict[str, dict[str, object]] | None = None) -> AvailableCommandsUpdate:
+    # Skills come after the built-ins and are marked so a client can group them instead of
+    # presenting an installed skill as another transport command. Name collisions keep the
+    # built-in: skill registration already skips registry names, and the extra guard covers an
+    # ACP-only command a skill could otherwise shadow.
+    commands = [
         AvailableCommand(name=name, description=description,
                          input=UnstructuredCommandInput(hint=hint) if hint else None)
-        for name, (description, hint) in COMMANDS.items()])
+        for name, (description, hint) in COMMANDS.items()]
+    taken = {name.lower() for name in COMMANDS}
+    def _usage(meta: dict[str, object]) -> int:
+        value = meta.get("usage")
+        return -value if type(value) is int else 0
+
+    for key, meta in sorted((skills or {}).items(), key=lambda item: (
+            _usage(item[1]), str(item[1].get("name") or item[0]))):
+        name = str(meta.get("name") or str(key).lstrip("/"))
+        if not name or "/" in name or name.lower() in taken:
+            continue
+        usage = meta.get("usage")
+        commands.append(AvailableCommand(
+            name=name,
+            description=str(meta.get("description") or "Skill"),
+            field_meta={"hermes": {
+                "kind": "skill",
+                "origin": str(meta.get("origin") or "local"),
+                "usage": usage if type(usage) is int else 0,
+            }},
+        ))
+    return AvailableCommandsUpdate(session_update="available_commands_update", available_commands=commands)
 
 
 def help_text() -> str:

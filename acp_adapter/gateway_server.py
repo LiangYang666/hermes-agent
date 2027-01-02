@@ -115,6 +115,9 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         self._lost_failure = None
         # Session -> editor MCP servers a replacement connection must re-attach.
         self._editor_mcp = {}
+        # Session -> installed skill commands advertised to the editor (``/skill`` -> metadata).
+        # Classification of a slash prompt uses this snapshot; refreshed on every attach.
+        self._skill_commands: dict[str, dict[str, dict[str, object]]] = {}
         self._permissions = {}
         # /btw bridge: task_id -> (gateway session id, future). The side question runs on the
         # gateway; `btw.complete` arrives on the shared event stream and resolves the ACP
@@ -264,6 +267,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 # editor's other sessions offline; its next prompt reports not_found.
                 logger.info("ACP session %s not re-attached after reconnect", session_id, exc_info=True)
                 self._snapshots.pop(session_id, None)
+                self._skill_commands.pop(session_id, None)
                 continue
             if not await self._adopt(session_id, snapshot, client=gateway):
                 continue
@@ -433,11 +437,37 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
         return {"models": models, "modes": modes, "field_meta": meta,
                 "config_options": options}
 
+    async def _load_skill_commands(self, session_id):
+        """The owner's installed skills for this session, best-effort (attach never fails over them)."""
+        from acp_adapter.gateway_session_meta import skill_commands_from_catalog
+        try:
+            payload = await (await self._client()).rpc("commands.catalog", session_id=session_id)
+        except Exception:
+            logger.debug("skill catalog read for %s refused", session_id, exc_info=True)
+            return {}
+        skills = skill_commands_from_catalog(payload)
+        if skills:
+            self._skill_commands[session_id] = skills
+        else:
+            self._skill_commands.pop(session_id, None)
+        return skills
+
+    def _skill_command_for(self, session_id, text):
+        """Skill slug named by ``text`` (``/name ...``), or None for ordinary text/built-ins."""
+        stripped = text.lstrip()
+        if not stripped.startswith('/'):
+            return None
+        name = stripped.split(None, 1)[0][1:].lower()
+        if not name or '/' in name:
+            return None
+        return name if f'/{name}' in (self._skill_commands.get(session_id) or {}) else None
+
     async def _after_attach(self, session_id, editor_id, info=None):
         from acp_adapter.gateway_session_meta import available_commands_update
         await asyncio.sleep(0)  # after the session reply: the editor routes updates by a known id
         try:
-            await self._conn.session_update(session_id=editor_id, update=available_commands_update())
+            skills = await self._load_skill_commands(session_id)
+            await self._conn.session_update(session_id=editor_id, update=available_commands_update(skills))
             await self._project_usage(session_id, editor_id,
                                       await (await self._client()).rpc("session.stats", session_id=session_id))
             await self._project_tool_inventory(session_id, editor_id)
@@ -974,6 +1004,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 for admission_id in ours():
                     self._lost[admission_id] = GatewayClientError("session_closed")
                 snapshot = self._snapshots.pop(session_id, None)
+                self._skill_commands.pop(session_id, None)
                 self._closed_sessions.add(session_id)
                 self._changed.notify_all()
             if snapshot is None:
@@ -1439,12 +1470,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
     async def _run_slash(self, held_id, session_id, text):
         """Run a slash command's local half: ``(answered, text to submit)``; answered ends the prompt."""
         command = _slash_command(text)
+        skill = False
         if command is None:
-            return False, text
+            skill_name = self._skill_command_for(session_id, text)
+            if skill_name is None:
+                return False, text
+            command = skill_name
+            skill = True
         from acp_adapter.gateway_commands import CommandRefused, run_command
         parts = text.strip().split(None, 1)
         try:
-            reply, text = await run_command(self, session_id, command, parts[1].strip() if len(parts) > 1 else '')
+            reply, text = await run_command(self, session_id, command, parts[1].strip() if len(parts) > 1 else '',
+                                            skill=skill)
         except CommandRefused as exc:
             # A named refusal is the command's answer, shown to the user; never a failed prompt.
             reply = str(exc)
