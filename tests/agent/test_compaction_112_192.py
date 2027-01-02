@@ -60,14 +60,23 @@ def test_p1_reserve_tri_state_matches_send_gate(monkeypatch):
     assert d.method == "inline_native" and d.reserve == 4096
     assert deadline.configured_output_reserve(compressor_capped) == 4096
 
-    # Non-native uncapped stays conservatively unknown on both sides.
+    # Non-native uncapped stays conservatively unknown in the decision, but the send-side
+    # admission gate keeps the historical "uncapped -> 0" semantics so the #163542 pause guard
+    # still admits a request that fits the window.
     monkeypatch.setattr(D, "_native_payload", lambda agent: None)
     non_native = _p1_agent()
     d = D.decide_compaction(non_native, pressure_tokens=200_000, messages=[])
     assert (d.method, d.reason, d.reserve) == ("local_summary", "native_unsupported", None)
-    assert deadline.configured_output_reserve(non_native) is None
-    assert deadline.request_fits_with_output_reserve(non_native, 1_000) is False
     assert D.resolve_output_reserve(non_native, native_route=False) is None
+    assert deadline.configured_output_reserve(non_native) == 0
+    assert deadline.request_fits_with_output_reserve(non_native, 1_000) is True
+
+    from agent.compaction.turn.preflight_flow import TurnCompactionGuard
+
+    guard = TurnCompactionGuard()
+    guard.paused = True
+    assert guard.admits_skip(non_native, 100_000) is True
+    assert guard.admits_skip(non_native, 300_000) is False
 
 
 # --------------------------------------------------------------------------- P2
@@ -165,11 +174,31 @@ def test_p3_retry_classification_backoff_and_retry_after():
     assert R.MAX_RETRY_AFTER_SECONDS == 30.0
 
     for exc in (TimeoutError(), httpx.ReadError("reset"), httpx.ConnectError("refused"),
-                OSError(32, "EPIPE"), OSError(104, "ECONNRESET"), _StatusError(429), _StatusError(503)):
+                OSError(32, "EPIPE"), OSError(60, "ETIMEDOUT"), OSError(104, "ECONNRESET"),
+                _StatusError(429), _StatusError(503)):
         assert R.classify_failure(exc) == "retry", repr(exc)
     for exc in (OSError(1, "EPERM"), _StatusError(401), _StatusError(403), _StatusError(400),
                 _StatusError(404), _StatusError(422), ValueError("bad")):
         assert R.classify_failure(exc) == "fallback", repr(exc)
+
+    # SDK-wrapped connect/read failures before a stream exists (the normal responses.create
+    # shape) must still retry, while an HTTP status error keeps its status semantics.
+    import openai
+
+    request = httpx.Request("POST", "https://api.openai.com/v1/responses")
+    assert R.classify_failure(openai.APIConnectionError(request=request)) == "retry"
+    assert R.classify_failure(openai.APITimeoutError(request=request)) == "retry"
+    try:
+        try:
+            raise httpx.ConnectError("refused")
+        except httpx.ConnectError as cause:
+            raise openai.APIConnectionError(request=request) from cause
+    except openai.APIConnectionError as wrapped:
+        assert R.classify_failure(wrapped) == "retry"
+    sdk_auth = openai.AuthenticationError(
+        "bad key", response=httpx.Response(401, request=request), body=None,
+    )
+    assert R.classify_failure(sdk_auth) == "fallback"
 
     plain = _StatusError(503)
     assert [R.retry_delay(plain, i) for i in (0, 1, 2, 7)] == [1.0, 3.0, 3.0, 3.0]
@@ -306,6 +335,39 @@ def test_p3_bounded_retries_exhaust_then_fallback(monkeypatch):
     assert commits == []
 
 
+def test_p3_guard_no_progress_timeout_falls_back_without_retry(monkeypatch):
+    from agent import auxiliary_client as aux
+    from agent.compaction import native_compaction as NC
+    from agent.compaction import native_retry as NR
+
+    real_guard = aux._CodexStreamGuard
+
+    class TimedOutGuard(real_guard):
+        def __init__(self, client, total, no_progress_timeout=None):
+            super().__init__(client, total, no_progress_timeout=no_progress_timeout)
+            self.timed_out.set()
+
+    monkeypatch.setattr(aux, "_CodexStreamGuard", TimedOutGuard)
+    calls: list[int] = []
+    built: list[int] = []
+    slept: list[float] = []
+
+    def create(**kwargs):
+        calls.append(1)
+        raise TimeoutError("no-progress timeout")
+
+    monkeypatch.setattr(NC, "_build_private_retry_client", lambda agent: built.append(1) or None)
+    monkeypatch.setattr(NR, "interruptible_backoff", lambda guard, seconds: slept.append(seconds) or False)
+
+    agent = _make_agent(responses_create=create)
+    commits = _record_commit(agent)
+    assert NC.try_native_manual_compaction(
+        agent, _sample_messages(), system_message="Sys", force=True, focus_topic=None,
+    ) is None
+    assert len(calls) == 1, "a guard no-progress timeout must not be retried"
+    assert built == [] and slept == [] and commits == []
+
+
 @pytest.mark.parametrize("exc", [_StatusError(401), _StatusError(400), ValueError("bad request")])
 def test_p3_auth_and_parameter_errors_fall_back_without_retry(monkeypatch, exc):
     from agent.compaction import native_compaction as NC
@@ -398,6 +460,52 @@ def test_p3_private_retry_client_uses_shared_false_and_zero_sdk_retries(monkeypa
     assert built == [("https://api.example.com/v1", False)]
     assert captured["http_client"] is fake_http
     assert captured["max_retries"] == 0
+
+
+def test_p3_private_retry_client_preserves_tls_and_closes_on_constructor_failure(monkeypatch):
+    from agent import codex_headers, process_bootstrap, served_model, ssl_verify
+    from agent.compaction import native_compaction as NC
+
+    resolve_calls: list[dict] = []
+    build_calls: list[tuple] = []
+    closed: list[int] = []
+
+    class FakeHTTP:
+        def close(self):
+            closed.append(1)
+
+    def fake_resolve(**kw):
+        resolve_calls.append(kw)
+        return "VERIFY_OBJ"
+
+    def fake_build(url, *, verify=True, shared=True, async_mode=False):
+        build_calls.append((url, verify, shared))
+        return FakeHTTP()
+
+    class FailingOpenAI:
+        def __init__(self, **kwargs):
+            raise RuntimeError("constructor failed")
+
+    monkeypatch.setattr(process_bootstrap, "build_keepalive_http_client", fake_build)
+    monkeypatch.setattr(process_bootstrap, "OpenAI", FailingOpenAI)
+    monkeypatch.setattr(ssl_verify, "resolve_httpx_verify", fake_resolve)
+    monkeypatch.setattr(codex_headers, "apply_required_codex_headers", lambda *a, **kw: None)
+    monkeypatch.setattr(served_model, "install_llm_response_hook", lambda client: client)
+
+    agent = SimpleNamespace(
+        base_url="https://api.openai.com/v1",
+        _client_kwargs={
+            "api_key": "test-key", "base_url": "https://api.openai.com/v1",
+            "ssl_ca_cert": "/tmp/company-ca.pem", "ssl_verify": False,
+        },
+    )
+    assert NC._build_private_retry_client(agent) is None
+    assert resolve_calls == [{
+        "ca_bundle": "/tmp/company-ca.pem", "ssl_verify": False,
+        "base_url": "https://api.openai.com/v1",
+    }]
+    assert build_calls == [("https://api.openai.com/v1", "VERIFY_OBJ", False)]
+    assert closed == [1], "a private http client must be closed when OpenAI() construction fails"
 
 
 # --------------------------------------------------------------------------- P3-b pool
@@ -555,6 +663,22 @@ def test_p4_record_attempt_emits_terminal_frames_and_reuses_active_run():
     assert S.current(agent4) is run and run.id == started_id
     assert all(frame[2]["id"] == started_id for frame in frames4)
     assert frames4[-1][2]["failureClass"] == "summary_server_failure"
+
+
+@pytest.mark.parametrize("failure_class", [
+    "would_grow", "no_progress", "empty_transcript", "attempt_superseded", "snapshot_stale",
+])
+def test_p4_deliberate_aborts_do_not_emit_retry_failure(failure_class):
+    from agent.compaction import status as S
+
+    agent, frames = _status_frames_agent()
+    result = S.record_attempt(agent, {
+        "attempt_id": f"att-{failure_class}", "method": "llm_summary",
+        "commit_status": "aborted", "failure_class": failure_class,
+    })
+    assert result is None
+    assert frames == []
+    assert S.current(agent) is None
 
 
 def test_p4_telemetry_attempt_ledger_reaches_status_channel(monkeypatch):

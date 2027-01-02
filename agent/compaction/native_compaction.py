@@ -641,15 +641,21 @@ def _build_private_retry_client(agent: Any) -> Optional[Any]:
                 "base_url": str(base_url_raw),
             }
         base_url = str(kwargs.get("base_url") or getattr(agent, "base_url", "") or "")
-        for key in ("http_client", "ssl_ca_cert", "ssl_verify"):
-            kwargs.pop(key, None)
+        ssl_ca_cert = kwargs.pop("ssl_ca_cert", None)
+        ssl_verify = kwargs.pop("ssl_verify", None)
+        kwargs.pop("http_client", None)
         kwargs["max_retries"] = 0
+        http_client = None
         try:
             from agent.process_bootstrap import build_keepalive_http_client
             from agent.ssl_verify import resolve_httpx_verify
 
             http_client = build_keepalive_http_client(
-                base_url, verify=resolve_httpx_verify(base_url=base_url), shared=False,
+                base_url,
+                verify=resolve_httpx_verify(
+                    ca_bundle=ssl_ca_cert, ssl_verify=ssl_verify, base_url=base_url,
+                ),
+                shared=False,
             )
             if http_client is not None:
                 kwargs["http_client"] = http_client
@@ -665,7 +671,15 @@ def _build_private_retry_client(agent: Any) -> Optional[Any]:
             logger.debug("Native compaction retry client: codex headers unavailable", exc_info=True)
         from agent import process_bootstrap
 
-        client = process_bootstrap.OpenAI(**kwargs)
+        try:
+            client = process_bootstrap.OpenAI(**kwargs)
+        except Exception:
+            if http_client is not None:
+                try:
+                    http_client.close()
+                except Exception:
+                    pass
+            raise
         try:
             from agent.served_model import install_llm_response_hook
 
@@ -802,10 +816,10 @@ def _run_native_compaction_request(
             # Pass client=None so a timeout closes only this attempt's stream, never agent.client.
             attempt_guard = _CodexStreamGuard(None, remaining, no_progress_timeout=no_progress_timeout)
             guard = attempt_guard
-            if attempt_guard.cancel_requested():
-                raise AuxiliaryExplicitCancellation()
-            attempt_guard.start()
             try:
+                if attempt_guard.cancel_requested():
+                    raise AuxiliaryExplicitCancellation()
+                attempt_guard.start()
                 stream_kwargs = bypass_sdk_request_transform({**resp_kwargs, "stream": True})
                 if attempt == 0:
                     active_client = agent.client
@@ -854,6 +868,17 @@ def _run_native_compaction_request(
                 attempt_guard.finish()
                 if _cancel_requested():
                     raise AuxiliaryExplicitCancellation() from exc
+                timed_out_event: Any = getattr(attempt_guard, "timed_out", None)
+                try:
+                    timed_out_now = bool(timed_out_event.is_set())
+                except Exception:
+                    timed_out_now = False
+                if isinstance(exc, TimeoutError) and timed_out_now:
+                    logger.warning(
+                        "Native manual compaction stream timed out (%s); falling back to local summarizer without retry",
+                        exc,
+                    )
+                    return None
                 last_exc = exc
                 retries_used = attempt
                 if native_retry.classify_failure(exc) != "retry" or retries_used >= len(native_retry.NATIVE_RETRY_BACKOFFS):

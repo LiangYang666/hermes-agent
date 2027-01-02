@@ -81,14 +81,17 @@ def request_exceeds_model_window(agent: Any, request_tokens: Any) -> Optional[bo
     return request_tokens > window
 
 
-def configured_output_reserve(agent: Any) -> Optional[int]:
-    """Output tokens reserved in the window, using the decision's tri-state semantics (#192 P1).
+def configured_output_reserve(agent: Any) -> int:
+    """Output tokens reserved for the send-side admission gate (``0`` when uncapped).
 
-    Explicit cap -> that many tokens; uncapped native route -> ``0`` (no reserve, server owns
-    compaction); uncapped non-native route -> ``None`` (unknown, conservative).
+    The decision's tri-state (#192 P1) reserves ``None`` for an uncapped non-native route so
+    elective compaction stays conservative. This gate is different: it only asks whether an
+    already-paused turn may skip another elective compaction, and treating an uncapped route as
+    infinitely reserved would silently disable the #163542 pause guard. Keep the historical
+    send-gate semantics here: explicit cap -> cap, uncapped -> 0.
     """
-    from agent.compaction.decision import effective_output_reserve
-    return effective_output_reserve(agent)
+    from agent.compaction.decision import configured_output_cap
+    return configured_output_cap(agent) or 0
 
 
 def request_fits_with_output_reserve(agent: Any, request_tokens: Any) -> bool:

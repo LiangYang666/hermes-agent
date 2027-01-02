@@ -9,6 +9,7 @@ inside the backoff sleep so a user stop neither retries nor steps into a fallbac
 from __future__ import annotations
 
 import time
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 
@@ -20,10 +21,10 @@ NATIVE_RETRY_BACKOFFS = (1.0, 3.0)
 # Never honour a server Retry-After larger than this many seconds.
 MAX_RETRY_AFTER_SECONDS = 30.0
 
-_MAX_RETRIES = len(NATIVE_RETRY_BACKOFFS)  # 2 retries after the first attempt
 _BACKOFF_POLL_SECONDS = 0.2
 
-_RETRY_ERRNOS = frozenset({32, 104, 54, 110})  # EPIPE, ECONNRESET (Linux/macOS), ETIMEDOUT
+_RETRY_ERRNOS = frozenset({32, 54, 60, 104, 110})  # EPIPE, ECONNRESET (macOS/Linux), ETIMEDOUT (macOS=60, Linux=110)
+_RETRY_TYPE_NAMES = frozenset({"APIConnectionError", "APITimeoutError"})
 
 
 def _status_code(exc: BaseException) -> Optional[int]:
@@ -46,23 +47,45 @@ def _is_http_error(exc: BaseException, names: tuple[str, ...]) -> bool:
     return bool(types) and isinstance(exc, types)
 
 
+def _exception_chain(exc: BaseException):
+    """Yield *exc* and its ``__cause__``/``__context__`` chain without cycles."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        for attr in ("__cause__", "__context__"):
+            nxt = getattr(current, attr, None)
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+
+
 def classify_failure(exc: BaseException) -> str:
     """``'retry'`` for bounded-retryable transport/rate errors, else ``'fallback'``.
 
     Unclassified exceptions are conservatively ``'fallback'`` (never guessed retryable).
+    SDK-wrapped connection/timeout errors are unwrapped: ``openai.responses.create`` commonly
+    raises ``openai.APIConnectionError``/``APITimeoutError`` around ``httpx`` failures before a
+    stream exists, not the raw ``httpx`` exception.
     """
-    if isinstance(exc, TimeoutError):
-        return "retry"
-    if _is_http_error(exc, ("ReadError", "ConnectError", "ReadTimeout", "ConnectTimeout",
-                            "WriteError", "PoolTimeout", "RemoteProtocolError", "TimeoutException")):
-        return "retry"
-    code = _status_code(exc)
-    if code is not None:
-        if code == 429 or 500 <= code <= 599:
+    for current in _exception_chain(exc):
+        if type(current).__name__ in _RETRY_TYPE_NAMES:
             return "retry"
-        return "fallback"
-    if isinstance(exc, OSError):
-        return "retry" if getattr(exc, "errno", None) in _RETRY_ERRNOS else "fallback"
+        if isinstance(current, TimeoutError):
+            return "retry"
+        if _is_http_error(current, ("ReadError", "ConnectError", "ReadTimeout", "ConnectTimeout",
+                                    "WriteError", "PoolTimeout", "RemoteProtocolError", "TimeoutException")):
+            return "retry"
+        code = _status_code(current)
+        if code is not None:
+            if code == 429 or 500 <= code <= 599:
+                return "retry"
+            return "fallback"
+        if isinstance(current, OSError):
+            return "retry" if getattr(current, "errno", None) in _RETRY_ERRNOS else "fallback"
     return "fallback"
 
 
@@ -93,6 +116,8 @@ def _header_retry_after(exc: BaseException) -> Optional[float]:
     except (TypeError, ValueError):
         try:
             when = parsedate_to_datetime(text)
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
             seconds = when.timestamp() - time.time()
         except Exception:
             return None
