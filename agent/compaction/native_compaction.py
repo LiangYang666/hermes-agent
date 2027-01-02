@@ -3,7 +3,8 @@
 ``context_management=[{"type": "compaction", "compact_threshold": N}]`` makes the server
 summarize older context into an opaque ``compaction`` item once the input crosses N tokens.
 Official Codex OAuth tries every model by default. The direct OpenAI API
-remains opt-in and limited to gpt-5.6. The local compressor stays armed as fallback
+remains opt-in; models from gpt-5.6 up (the gpt-6 family and newer) are eligible.
+The local compressor stays armed as fallback
 (native threshold clamped below the local trigger); compaction items
 ride the ``codex_reasoning_items`` sidecar. Manual ``/compress`` uses the same gate to send a
 ``compaction_trigger`` item (see the section at the end). No eager transport imports (shared gate, no cycles).
@@ -12,6 +13,7 @@ ride the ``codex_reasoning_items`` sidecar. Manual ``/compress`` uses the same g
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional
@@ -76,6 +78,25 @@ def native_compaction_enabled(agent: Any) -> bool:
     return mode is True or (mode == "auto" and is_codex_compaction_route(agent))
 
 
+# Models the direct OpenAI API accepts ``context_management`` on without stalling.
+# Live-verified against api.openai.com (streaming, compaction item emitted and stream
+# completed): gpt-5.6 family and every gpt-6 model pass; gpt-5.1/gpt-5.2 (and
+# gpt-5.4-nano) stall server-side with no structured rejection. Hence a version floor
+# on the model name instead of the old ``"gpt-5.6"`` substring check, which wrongly
+# excluded the whole gpt-6 family.
+_DIRECT_API_COMPACTION_FLOOR = (5, 6)
+_DIRECT_API_MODEL_VERSION = re.compile(
+    r"(?:^|/)gpt-(\d+)(?:\.(\d+))?(?=[-.@_/]|$)", re.IGNORECASE
+)
+
+
+def _direct_api_compaction_eligible(model: str) -> bool:
+    match = _DIRECT_API_MODEL_VERSION.search(model)
+    if not match:
+        return False
+    return (int(match.group(1)), int(match.group(2) or 0)) >= _DIRECT_API_COMPACTION_FLOOR
+
+
 def is_native_compaction_model(
     model: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
 ) -> bool:
@@ -86,7 +107,7 @@ def is_native_compaction_model(
     if (provider or "").strip().lower() == "openai-codex":
         return is_official_codex_base_url(base_url or "")
     # Older direct API models can stall instead of rejecting context_management.
-    return "gpt-5.6" in model.lower()
+    return _direct_api_compaction_eligible(model)
 
 
 def resolve_native_compaction_capabilities(

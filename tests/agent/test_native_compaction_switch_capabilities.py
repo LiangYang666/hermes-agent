@@ -10,6 +10,26 @@ def test_trusted_destination_capabilities_are_explicitly_enabled():
     assert capabilities == {"native_compaction": True}
 
 
+def test_gpt6_capabilities_enabled_on_direct_api_provider():
+    capabilities = resolve_native_compaction_capabilities(
+        model="gpt-6-luna",
+        base_url="https://api.openai.com/v1",
+        provider="openai-api",
+    )
+
+    assert capabilities == {"native_compaction": True}
+
+
+def test_gpt6_capabilities_denied_on_relay():
+    capabilities = resolve_native_compaction_capabilities(
+        model="gpt-6-luna",
+        base_url="https://openrouter.ai/api/v1",
+        provider="openrouter",
+    )
+
+    assert capabilities == {"native_compaction": False}
+
+
 def test_untrusted_destination_capabilities_are_explicitly_denied():
     capabilities = resolve_native_compaction_capabilities(
         model="gpt-5.6",

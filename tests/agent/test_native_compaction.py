@@ -4,6 +4,11 @@ Live behavior verified 2026-08-08 against api.openai.com: gpt-5.6 and
 gpt-5.3-codex accept ``context_management`` and emit compaction items;
 gpt-5.1/gpt-5.2 fail server-side (HTTP 500 / stream stall) with no
 structured rejection — hence the model-family gate on the direct API.
+
+Re-verified 2027-01-02 (streaming): every gpt-6 model (gpt-6 through
+gpt-6.3-astra) emits a compaction item and completes the stream, as do
+gpt-5.6-*; gpt-5.1/gpt-5.2/gpt-5.4-nano still stall. The gate is
+therefore a version floor (>= gpt-5.6) rather than a name substring.
 """
 
 from types import SimpleNamespace
@@ -47,11 +52,34 @@ class TestModelGate:
         assert is_native_compaction_model("gpt-5.6-mini")
         assert is_native_compaction_model("GPT-5.6-2026-07-15")
 
+    def test_gpt6_family_eligible(self):
+        for model in (
+            "gpt-6",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "GPT-6.1-TERRA",
+            "openai/gpt-6.2-sol",
+        ):
+            assert is_native_compaction_model(model), model
+
+    def test_newer_generations_eligible_by_version_floor(self):
+        assert is_native_compaction_model("gpt-7")
+        assert is_native_compaction_model("gpt-10.2-any")
+
     def test_other_models_ineligible_without_codex_oauth(self):
         # gpt-5.1/5.2 fail server-side on context_management (live-verified);
         # gpt-5.3-codex works upstream but is outside the supported set.
-        for model in ("gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-4o", "o3", ""):
-            assert not is_native_compaction_model(model)
+        for model in (
+            "gpt-5.1", "gpt-5.2", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-nano",
+            "gpt-5.5", "gpt-4o", "chatgpt-4o-latest", "o3", "",
+        ):
+            assert not is_native_compaction_model(model), model
         assert not is_native_compaction_model(None)
 
 
