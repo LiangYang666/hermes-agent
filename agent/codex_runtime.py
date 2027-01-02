@@ -974,14 +974,20 @@ def _codex_event_has_content(event: Any) -> bool:
 
     Lifecycle/keepalive frames and empty structural deltas prove transport
     liveness, but do not mean the model has begun producing its response.
+    Compaction lifecycle items (added/done) are substantive progress for a
+    compaction request, which intentionally emits no text delta.
     """
     event_type = _event_field(event, "type")
     if event_type in _CODEX_PROGRESS_DELTA_TYPES:
         return bool(_event_field(event, "delta"))
-    if event_type == "response.output_item.added":
+    if event_type in ("response.output_item.added", "response.output_item.done"):
         item = _event_field(event, "item")
-        return "function_call" in str(_event_field(item, "type") or "") and any(
-            bool(_event_field(item, field)) for field in ("id", "call_id", "name", "arguments"))
+        item_type = str(_event_field(item, "type") or "")
+        if item_type == "compaction":
+            return True
+        if event_type == "response.output_item.added" and "function_call" in item_type:
+            return any(bool(_event_field(item, field)) for field in ("id", "call_id", "name", "arguments"))
+        return False
     return False
 
 
@@ -996,8 +1002,12 @@ def _codex_wire_output_kind(event: Any) -> str | None:
         parts = _event_field(_event_field(event, "item"), "content") or ()
         return "refusal" if any(_event_field(p, "type") == "refusal" and _event_field(p, "refusal")
                                 for p in parts if p is not None) else None
-    if ("function_call" in event_type or event_type == "response.output_item.added") and _codex_event_has_content(event):
+    if "function_call" in event_type and _codex_event_has_content(event):
         return "tool"
+    if event_type == "response.output_item.added" and _codex_event_has_content(event):
+        item = _event_field(event, "item")
+        if "function_call" in str(_event_field(item, "type") or ""):
+            return "tool"
     return None
 
 

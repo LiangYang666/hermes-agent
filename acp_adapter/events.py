@@ -59,6 +59,19 @@ def make_status_update(kind: Any = "lifecycle", text: Any = "", items: Any = Non
             "adopted": bool(compaction.get("adopted")),
             "retained": compaction.get("retained"),
             "retryable": compaction.get("retryable"),
+            # Attempt-ledger fields (#192 P4); missing keys degrade to null, old keys unchanged.
+            "commitStatus": compaction.get("commitStatus"),
+            "failureClass": compaction.get("failureClass"),
+            "auxProvider": compaction.get("auxProvider"),
+            "auxModel": compaction.get("auxModel"),
+            "tokensBefore": compaction.get("tokensBefore"),
+            "tokensAfter": compaction.get("tokensAfter"),
+            "effectiveThreshold": compaction.get("effectiveThreshold"),
+            "contextLimit": compaction.get("contextLimit"),
+            "summaryGenerationMs": compaction.get("summaryGenerationMs"),
+            "auxCallDurationMs": compaction.get("auxCallDurationMs"),
+            "commitMs": compaction.get("commitMs"),
+            "queueWaitMs": compaction.get("queueWaitMs"),
         }
     if isinstance(items, (list, tuple)) and items:
         payload["items"] = list(items)

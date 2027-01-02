@@ -14,6 +14,20 @@ and carries the exact same payload shape on ``_meta.hermes.compaction``:
       "adopted": bool,              # True only on ``completed`` after the result was committed
       "retained": str|None,         # new_input|turn|tool_results
       "retryable": bool|None,
+      # Attempt-ledger fields (issue #192 P4): stable enums / non-negative ints / identifiers only,
+      # never message, summary, prompt, error text or credentials; missing = null.
+      "commitStatus": str|None,     # committed|aborted|failed|blocked|skipped|unknown|other
+      "failureClass": str|None,     # closed compaction failure-class enum, "none" when clean
+      "auxProvider": str|None,
+      "auxModel": str|None,
+      "tokensBefore": int|None,
+      "tokensAfter": int|None,
+      "effectiveThreshold": int|None,
+      "contextLimit": int|None,
+      "summaryGenerationMs": int|None,
+      "auxCallDurationMs": int|None,
+      "commitMs": int|None,
+      "queueWaitMs": int|None,
     }
 
 Rules:
@@ -49,6 +63,45 @@ FALLBACK_UNKNOWN_RESERVE = "unknown_reserve"
 FALLBACK_ROUTE_CHANGED = "route_changed"
 FALLBACK_STALE = "stale"
 FALLBACK_ERROR = "error"
+
+# Closed enums for attempt-ledger fields; unknown values collapse to "other".
+COMMIT_STATUSES = ("committed", "aborted", "failed", "blocked", "skipped", "unknown", "other")
+ATTEMPT_FIELDS = (
+    "commitStatus", "failureClass", "auxProvider", "auxModel", "tokensBefore", "tokensAfter",
+    "effectiveThreshold", "contextLimit", "summaryGenerationMs", "auxCallDurationMs", "commitMs",
+    "queueWaitMs",
+)
+_CANCELLED_FAILURE_CLASSES = frozenset({
+    "commit_fence_cancelled", "stall_interrupted", "session_ownership_lost",
+})
+
+
+def _closed_status(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    return value if value in COMMIT_STATUSES else "other"
+
+
+def _closed_failure_class(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        from agent.compaction.compaction_events import failure_class as _normalize
+
+        return _normalize(value.strip())
+    except Exception:
+        return "other"
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _bounded_identifier(value: Any, max_length: int = 256) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()[:max_length] or None
 
 
 def _message_for(phase: str, method: str, fallback_reason: Optional[str], retained: Optional[str]) -> str:
@@ -93,6 +146,48 @@ class CompactionStatus:
         self.adopted = False
         self.terminal = False
         self.resumed_emitted = False
+        self.attempt_id: Optional[str] = None
+        self.commit_status: Optional[str] = None
+        self.failure_class: Optional[str] = None
+        self.aux_provider: Optional[str] = None
+        self.aux_model: Optional[str] = None
+        self.tokens_before: Optional[int] = None
+        self.tokens_after: Optional[int] = None
+        self.effective_threshold: Optional[int] = None
+        self.context_limit: Optional[int] = None
+        self.summary_generation_ms: Optional[int] = None
+        self.aux_call_duration_ms: Optional[int] = None
+        self.commit_ms: Optional[int] = None
+        self.queue_wait_ms: Optional[int] = None
+
+    def apply_attempt(self, record: dict[str, Any]) -> None:
+        """Hydrate the attempt-ledger fields from one content-free attempt telemetry record."""
+        if not isinstance(record, dict):
+            return
+        attempt_id = record.get("attempt_id")
+        self.attempt_id = attempt_id if isinstance(attempt_id, str) and attempt_id else self.attempt_id
+        self.commit_status = _closed_status(record.get("commit_status"))
+        self.failure_class = _closed_failure_class(record.get("failure_class"))
+        self.aux_provider = _bounded_identifier(
+            record.get("aux_provider") or record.get("summarizer_provider"), 64,
+        )
+        self.aux_model = _bounded_identifier(
+            record.get("aux_model") or record.get("summarizer_model"), 256,
+        )
+        self.tokens_before = _int_or_none(record.get("tokens_before"))
+        self.tokens_after = _int_or_none(record.get("tokens_after"))
+        self.effective_threshold = _int_or_none(
+            record.get("effective_threshold") if record.get("effective_threshold") is not None
+            else record.get("threshold_tokens")
+        )
+        self.context_limit = _int_or_none(
+            record.get("main_context_limit") if record.get("main_context_limit") is not None
+            else record.get("context_limit")
+        )
+        self.summary_generation_ms = _int_or_none(record.get("summary_generation_ms"))
+        self.aux_call_duration_ms = _int_or_none(record.get("aux_call_duration_ms"))
+        self.commit_ms = _int_or_none(record.get("commit_ms"))
+        self.queue_wait_ms = _int_or_none(record.get("queue_wait_ms"))
 
     # -- payload -------------------------------------------------------------------------------------
 
@@ -124,6 +219,18 @@ class CompactionStatus:
             "adopted": bool(phase == "completed" and adopted),
             "retained": self.retained,
             "retryable": retryable if isinstance(retryable, bool) else None,
+            "commitStatus": self.commit_status,
+            "failureClass": self.failure_class,
+            "auxProvider": self.aux_provider,
+            "auxModel": self.aux_model,
+            "tokensBefore": self.tokens_before,
+            "tokensAfter": self.tokens_after,
+            "effectiveThreshold": self.effective_threshold,
+            "contextLimit": self.context_limit,
+            "summaryGenerationMs": self.summary_generation_ms,
+            "auxCallDurationMs": self.aux_call_duration_ms,
+            "commitMs": self.commit_ms,
+            "queueWaitMs": self.queue_wait_ms,
         }
 
     # -- emission ------------------------------------------------------------------------------------
@@ -232,3 +339,67 @@ def emit_resumed_if_needed(agent: Any) -> None:
         run.resumed()
     except Exception:
         logger.debug("compaction resumed status failed", exc_info=True)
+
+
+def _status_method_for(record: dict[str, Any]) -> str:
+    method = str(record.get("method") or "").strip().lower()
+    if record.get("prepared_summary") is True or method == "prepared_summary":
+        return "prepared_summary"
+    if method == "native_inline":
+        return "native_inline"
+    if method == "native_checkpoint" or record.get("route") == "codex_app_server" or method == "provider":
+        return "native_checkpoint"
+    return "local_summary"
+
+
+def _attempt_terminal(record: dict[str, Any]) -> tuple[str, bool, Optional[bool]]:
+    failure = _closed_failure_class(record.get("failure_class"))
+    commit_status = _closed_status(record.get("commit_status"))
+    retryable = record.get("retryable")
+    retryable = retryable if isinstance(retryable, bool) else True
+    if record.get("history_rewritten") is True or commit_status == "committed":
+        return "completed", True, None
+    if commit_status == "aborted" and (
+        failure in _CANCELLED_FAILURE_CLASSES or "cancel" in (failure or "") or "interrupt" in (failure or "")
+    ):
+        return "cancelled", False, retryable
+    return "failed", False, retryable
+
+
+def record_attempt(agent: Any, record: dict[str, Any], *, emit: bool = True) -> Optional[dict[str, Any]]:
+    """Feed one content-free attempt telemetry record into the existing status channel (#192 P4).
+
+    Reuses the active run (same id/phase, monotonic host merge) when one is live; otherwise a
+    new run is emitted only when a structured ``status_callback`` consumer is wired (ACP/gateway),
+    so CLI-only agents keep their existing output. Never raises into compaction.
+    """
+    try:
+        if not isinstance(record, dict):
+            return None
+        attempt_id = record.get("attempt_id") if isinstance(record.get("attempt_id"), str) else None
+        run = current(agent)
+        if run is not None and run.terminal and run.attempt_id and attempt_id and run.attempt_id == attempt_id:
+            run.apply_attempt(record)
+            return run.payload(run.phase or "failed")
+        if run is not None and not run.terminal:
+            method = _status_method_for(record)
+            if method in METHODS:
+                run.method = method
+            run.apply_attempt(record)
+            if emit and run.phase in PHASES:
+                return run.emit(run.phase)
+            return run.payload(run.phase or "waiting")
+        if not emit or not callable(getattr(agent, "status_callback", None)):
+            return None
+        run = begin(agent, method=_status_method_for(record), emit=False)
+        run.attempt_id = attempt_id or run.attempt_id
+        run.apply_attempt(record)
+        phase, _adopted, retryable = _attempt_terminal(record)
+        if phase == "completed":
+            return run.completed(retained="turn")
+        if phase == "cancelled":
+            return run.cancelled(retained="turn", retryable=bool(retryable))
+        return run.failed(retained="turn", retryable=bool(retryable))
+    except Exception:
+        logger.debug("compaction status record_attempt failed", exc_info=True)
+        return None

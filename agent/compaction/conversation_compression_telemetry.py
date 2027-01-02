@@ -141,6 +141,12 @@ def _emit_compression_attempt_telemetry(
         )
         _log_attempt_record(payload)
         publish_attempt(agent, payload)
+        try:
+            from agent.compaction.status import record_attempt
+
+            record_attempt(agent, payload)
+        except Exception:
+            logger.debug("compaction status attempt sync failed", exc_info=True)
         from hermes_cli.observability.shared_metrics_events import finish_compression_attempt
 
         finish_compression_attempt(
