@@ -18,15 +18,19 @@ class CommandRefused(GatewayClientError):
     """A refusal the editor shows as the command's reply (the prompt itself ends normally)."""
 
 
-async def run_command(agent, session_id, command, arg):
+async def run_command(agent, session_id, command, arg, *, skill: bool = False):
     """``(reply, None)`` for a command answered here, or ``(None, text)`` when ``text`` is to be
     submitted as the prompt. A refusal raises ``CommandRefused`` (or the owner's RPC error).
 
     ``ROUTES`` (below) is the one table of what ACP answers itself; every other registry command,
-    the reads included, is the owner's ``slash.exec`` answer (``_forward``)."""
+    the reads included, is the owner's ``slash.exec`` answer (``_forward``). An installed skill is
+    the owner's ``command.dispatch`` directive: ``slash.exec`` refuses skills on purpose so a
+    client cannot mistake the loading banner for the prompt.
+    """
     route = ROUTES.get(command)
     if route is None:
-        return await _forward(agent, await agent._client(), session_id, command, arg)
+        return await (_dispatch_skill(agent, await agent._client(), session_id, command, arg)
+                      if skill else _forward(agent, await agent._client(), session_id, command, arg))
     return await route[1](agent, session_id, command, arg)
 
 
@@ -87,10 +91,37 @@ async def _discard_unknown(agent, session_id, _command, admission_id):
     return 'Discarded the lost turn. Queued messages can continue.', None
 
 
+async def _consume_directive(agent, session_id, command, reply):
+    """Turn the owner's skill/send directive into ``(None, prompt)`` after its notice, else text."""
+    import acp
+    if reply.get('type') in ('skill', 'send'):
+        if reply.get('notice') and agent._conn:
+            await agent._conn.session_update(session_id=agent._editor_id(session_id),
+                                             update=acp.update_agent_message_text(reply['notice'] + '\n'))
+        message = reply.get('message')
+        if isinstance(message, str) and message.strip():
+            return None, message
+        return (f'/{command}: {"skill payload missing message" if reply.get("type") == "skill" else "empty message"}',
+                None)
+    return str(reply.get('output') or reply.get('notice') or f'/{command}: no output'), None
+
+
+async def _dispatch_skill(agent, client, session_id, command, arg):
+    """Route an installed skill through the owner's ``command.dispatch``; it expands the skill body."""
+    try:
+        reply = await client.rpc('command.dispatch', session_id=session_id, name=command, arg=arg)
+    except GatewayRPCError as exc:
+        if exc.code == 4018 or 'not a quick/plugin' in str(exc):
+            raise CommandRefused(str(exc)) from exc
+        raise
+    if not isinstance(reply, dict):
+        raise GatewayClientError('command.dispatch returned an invalid directive')
+    return await _consume_directive(agent, session_id, command, reply)
+
+
 async def _forward(agent, client, session_id, command, arg):
     """The owner's ``slash.exec`` answer: its report, a turn to submit (a skill body or the turn a
     command built, after its notice), or the shared refusal for a command it does not serve."""
-    import acp
     from hermes_cli.gateway_chat_commands import refusal
     try:
         reply = await client.rpc('slash.exec', session_id=session_id, command=f'/{command} {arg}'.strip())
@@ -98,12 +129,9 @@ async def _forward(agent, client, session_id, command, arg):
         if str(exc) != 'unsupported_command':
             raise
         raise CommandRefused(refusal(command)) from exc
-    if reply.get('type') in ('skill', 'send'):
-        if reply.get('notice') and agent._conn:
-            await agent._conn.session_update(session_id=agent._editor_id(session_id),
-                                             update=acp.update_agent_message_text(reply['notice'] + '\n'))
-        return None, reply['message']
-    return str(reply.get('output') or reply.get('notice') or f'/{command}: no output'), None
+    if not isinstance(reply, dict):
+        raise GatewayClientError('slash.exec returned an invalid directive')
+    return await _consume_directive(agent, session_id, command, reply)
 
 
 async def _rename(agent, client, session_id, title):

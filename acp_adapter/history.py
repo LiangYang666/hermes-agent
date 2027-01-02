@@ -13,7 +13,7 @@ from acp_adapter.tools import build_tool_complete, build_tool_start, coerce_tool
 from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor
 from agent.turn_failure_copy import (
     CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_METADATA_KEY, CONTENT_REFUSED_NOTICE)
-from session_rules.turns import _may_carry_paraphrased_handoff
+from session_rules.turns import _may_carry_paraphrased_handoff, describe_skill_invocation
 
 
 def _flatten_history_text(value: Any) -> str:
@@ -78,8 +78,13 @@ def _history_tool_call_name_args(tool_call: dict[str, Any]) -> tuple[str, dict[s
     return name, coerce_tool_args(raw_args)
 
 
-def _history_message_chunk(role: str, message: dict[str, Any]) -> UserMessageChunk | AgentMessageChunk | None:
-    text = _flatten_history_text(message.get("content"))
+def _history_message_chunk(role: str, message: dict[str, Any], *, display: bool = False):
+    raw = message.get("display_content") if message.get("display_content") is not None else message.get("content")
+    text = _flatten_history_text(raw)
+    if role == "user" and display:
+        # A slash-skill turn persists the expanded skill body; editor transcript replay shows the
+        # invocation the operator typed, exactly like the gateway's own display projection.
+        text = describe_skill_invocation(text, separator=" ") or text
     if not text:
         return None
     cls, session_update = _HISTORY_CHUNK_TYPES[role]
@@ -122,7 +127,7 @@ def _user_history_updates(message: dict[str, Any]):
             )
         yield acp.update_agent_message_text(notice)
         return
-    if (chunk := _history_message_chunk("user", message)) is not None:
+    if (chunk := _history_message_chunk("user", message, display=True)) is not None:
         yield chunk
 
 
