@@ -5,6 +5,7 @@ import asyncio
 from contextlib import suppress
 import logging
 import os
+import time
 import uuid
 
 import acp
@@ -1879,12 +1880,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
             from acp_adapter.gateway_session_meta import title_update
             await self._conn.session_update(session_id=editor_id, update=title_update(title))
 
-    async def _ask_card(self, editor_id, tool_call, options):
+    async def _ask_card(self, editor_id, tool_call, options, *, timeout_s: float | None = None):
         """Raise a permission card and close it once it settles. A prompt answered elsewhere (another
         viewer, the approval or clarify timeout) cancels this wait; the card then closes as ``failed``
-        too, or the editor keeps a pending card whose buttons answer a request already gone."""
+        too, or the editor keeps a pending card whose buttons answer a request already gone.
+
+        ``_meta.hermes.timeoutS`` carries the window Hermes itself enforces, so the editor can show a
+        truthful countdown and expire with the agent instead of guessing a shorter constant. The ACP
+        SDK turns keyword arguments into the request's ``_meta`` object (``hermes=...`` → ``_meta``)."""
+        extra = {"hermes": {"timeoutS": int(timeout_s)}} if timeout_s and timeout_s > 0 else {}
         try:
-            response = await self._conn.request_permission(session_id=editor_id, tool_call=tool_call, options=options)
+            response = await self._conn.request_permission(
+                session_id=editor_id, tool_call=tool_call, options=options, **extra)
         except asyncio.CancelledError:
             await self._close_card(editor_id, tool_call, options, None)
             raise
@@ -1959,7 +1966,18 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
                 tool_call = build_acp_edit_tool_call(EditProposal(**prompt['edit']))
             else:
                 tool_call = _build_permission_tool_call(prompt.get('command', ''), prompt.get('description', ''))
-            response = await self._ask_card(self._editor_id(session_id), tool_call, options)
+            # The window Hermes itself enforces: prefer the prompt's absolute deadline (so a viewer
+            # attaching late counts the remaining time), then the registered window, then the CLI's
+            # shared approvals.timeout. Never a local constant — this is what the card counts down.
+            deadline_at = prompt.get('deadline_at')
+            if deadline_at is not None:
+                timeout_s = max(1.0, float(deadline_at) - time.time())
+            elif prompt.get('timeout_s') is not None:
+                timeout_s = float(prompt['timeout_s'])
+            else:
+                from acp_adapter.permissions import resolve_permission_timeout
+                timeout_s = resolve_permission_timeout(None)
+            response = await self._ask_card(self._editor_id(session_id), tool_call, options, timeout_s=timeout_s)
             # Transport loss/cancel is not a denial: the canonical waiter belongs
             # to the execution and may still be answered by another viewer.
             if not isinstance(response.outcome, AllowedOutcome):

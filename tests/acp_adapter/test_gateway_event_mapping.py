@@ -105,6 +105,29 @@ async def test_an_answered_permission_card_is_closed(choice, status):
 
 
 @pytest.mark.asyncio
+async def test_permission_card_carries_the_hermes_timeout_window():
+    """The editor must count down the window Hermes enforces — not a client-side guess. The request
+    carries it as ``_meta.hermes.timeoutS``; ACP's ``request_permission`` builds ``_meta`` from kwargs."""
+    import time
+
+    editor = agent()
+    editor._conn.request_permission.return_value = SimpleNamespace(
+        outcome=AllowedOutcome(outcome='selected', option_id='allow_once'))
+    editor._gateway.rpc.return_value = {'status': 'resolved'}
+    prompt = {'kind': 'approval', 'prompt_id': 'p', 'execution_generation': 1, 'command': 'rm -r x',
+              'description': 'recursive delete', 'choices': ['once', 'deny'], 'timeout_s': 900}
+    await editor._answer_permission('s', prompt)
+    assert editor._conn.request_permission.await_args.kwargs['hermes'] == {'timeoutS': 900}
+
+    # A viewer attaching late gets the remaining window, from the prompt's absolute deadline.
+    editor._conn.request_permission.reset_mock()
+    prompt['deadline_at'] = time.time() + 120
+    await editor._answer_permission('s', prompt)
+    sent = editor._conn.request_permission.await_args.kwargs['hermes']['timeoutS']
+    assert 115 <= sent <= 120, sent
+
+
+@pytest.mark.asyncio
 async def test_an_answered_clarify_card_is_closed():
     editor = agent()
     editor._conn.request_permission.return_value = SimpleNamespace(

@@ -20,7 +20,7 @@ class Editor:
     def __init__(self, script):
         self.script, self.cards = list(script), []
 
-    async def request_permission(self, session_id, tool_call, options):
+    async def request_permission(self, session_id, tool_call, options, **kwargs):
         self.cards.append([option.option_id for option in options])
         step = self.script.pop(0)
         if isinstance(step, Exception):
